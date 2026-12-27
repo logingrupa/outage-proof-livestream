@@ -19,21 +19,22 @@
 # params (-RecordingFilenameGlob, -ObsProcessName, -GrowthStallSustainedWindowSeconds,
 # -GrowthStallDegradedWindowSeconds, -ObsLivenessOverrideLiteral) on top of the 03-03
 # coordinated fix (regex-targets $recordingFolderPath/$recordingFilenameGlob/
-# $obsLivenessOverride, not the removed $recordingFilePath). Also new here:
-# Start-SecondValidMpegtsRecording (rotation fixture, Plan 05) and a pause-not-stop
-# capability on Start-ValidMpegtsGrowthWriter (-PauseAfterSeconds/-PauseDurationSeconds)
-# for asserting end-detection does not fire on a brief growth stall.
+# $obsLivenessOverride, not the removed $recordingFilePath).
 #
-# Exports: New-SampleMpegtsFile, Start-SyntheticMpegtsWriter, Stop-SyntheticMpegtsWriter,
-#          Start-SrtListener, Stop-SrtListener, Test-ByteRangeEquality,
-#          Invoke-FfmpegSrtFailureCapture, New-TestTunedPusherCopy,
-#          Start-ValidMpegtsGrowthWriter, Stop-ValidMpegtsGrowthWriter,
-#          Start-SecondValidMpegtsRecording, New-StdinStallStandinFfmpeg,
-#          New-FakePusherProcess
+# Exports: see the end of this file. The receiver is in RelayReceiverHelpers.psm1, the
+# pusher process and its waits in PusherProcessHelpers.psm1.
+#
+# The confirmed-delivery fixtures are in DeliveryTestHelpers.psm1.
 
 Set-StrictMode -Version Latest
 
+# Re-exported at the end of this file, so a test imports only TestHelpers.psm1.
+Import-Module (Join-Path $PSScriptRoot 'RelayReceiverHelpers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'PusherProcessHelpers.psm1') -Force
+
 $script:TransportStreamPacketSizeBytes = 188
+# PAT, SDT and the PMT of ffmpeg's muxer: tables, repeated all through the stream.
+$script:StreamTablePacketIds = @(0x0000, 0x0011, 0x1000)
 
 function New-SampleMpegtsFile {
     <#
@@ -55,7 +56,9 @@ function New-SampleMpegtsFile {
     $ffmpegArguments = @(
         '-y',
         '-f', 'lavfi', '-i', "testsrc=duration=$DurationSeconds`:size=$VideoSize`:rate=$FrameRate",
-        '-c:v', 'libx264',
+        # A keyframe every 2 s, like OBS. x264's own default is 10 s, and ffmpeg sends nothing
+        # for a resumed session that ends before its first keyframe.
+        '-c:v', 'libx264', '-g', (2 * $FrameRate),
         '-f', 'mpegts', $OutputPath
     )
 
@@ -189,134 +192,20 @@ function Stop-SyntheticMpegtsWriter {
     }
 }
 
-function Start-SrtListener {
+function Get-PacketId {
     <#
     .SYNOPSIS
-    Spawns a local ffmpeg SRT receiver (mode=listener) writing received bytes to disk,
-    so byte-continuity is provable by file comparison (D-20). Binds explicitly to
-    127.0.0.1 — an empty host segment ("srt://:<port>?...") fails "Bad parameters" on
-    this ffmpeg/libsrt build (Wave 1 spike deviation, 01-01-SUMMARY.md).
-
-    .OUTPUTS
-    The receiver System.Diagnostics.Process, already started with async stderr/stdout
-    draining (Pitfall 5 deadlock avoidance), carrying two added members: StderrTailLines
-    (the retained receiver stderr) and ErrorSubscriptionId (unregistered by
-    Stop-SrtListener). The Process itself is returned unchanged so every existing caller
-    keeps working -- .HasExited, .WaitForExit(), .Id and `Stop-SrtListener -Process` are
-    all untouched.
-
-    .NOTES
-    StderrTailLines exists because its absence cost a phase. This function used to call
-    BeginErrorReadLine() with NO handler and no sink, which does not disable stderr --
-    it actively drains it into the void. The RECEIVER's stderr is the only witness that
-    can distinguish "the sender never emitted the tail" from "the sender emitted it and
-    the transport dropped it": on the byte-losing runs the sender reported frame=783 /
-    Lsize=348KiB while the receiver reported frame=721 / Lsize=318KiB, and that 30KiB
-    difference is what finally located the loss in the SRT close rather than in
-    Stop-FfmpegProcess, where it had been misattributed for a phase
-    (.planning/debug/ffmpeg-tail-flush-on-stop.md). A test fixture that discards the
-    evidence of the failure it exists to catch is not neutral -- it is a fixture that
-    launders a real defect into "flakiness".
-
-    Mirrors Start-FfmpegProcess's bounded synchronized ring buffer (T-02-BUF) rather
-    than introducing a second stderr-retention pattern: the handler fires on a
-    different thread than the caller that later reads the buffer, so the synchronized
-    wrapper is required, and the ring trim keeps a chatty/looping ffmpeg from growing
-    it without bound.
+    The packet id (PID) of every TS packet in a range that starts at a packet.
     #>
     param(
-        [Parameter(Mandatory)] [int] $Port,
-        [Parameter(Mandatory)] [string] $OutputPath,
-        [int] $LatencyMicroseconds = 500000,
-        [int] $TimeoutMicroseconds = 10000000,
-        [int] $MaxStderrTailLines = 20,
-        # Must mirror lib/FfmpegProcess.psm1's $script:DefaultSrtTransmissionType. This
-        # fixture stands in for the relay VPS, and SRT REJECTS a file-mode caller against
-        # a live-mode listener at handshake ("MessageAPI/StreamAPI collision"), so a
-        # mismatch here does not quietly weaken the tests -- it fails every integration
-        # test outright with an I/O error at connect. Kept as a parameter so a test can
-        # deliberately pin 'live' to reproduce the discarded-in-flight-window defect.
-        [ValidateSet('file', 'live')] [string] $TransmissionType = 'file'
+        [Parameter(Mandatory)] [string] $Path,
+        [Parameter(Mandatory)] [long] $StartOffset,
+        [Parameter(Mandatory)] [int] $Length
     )
 
-    $outputDirectory = Split-Path -Parent $OutputPath
-    if ($outputDirectory -and -not (Test-Path -LiteralPath $outputDirectory)) {
-        New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-    }
-
-    $listenerUrl = "srt://127.0.0.1:$Port`?mode=listener&transtype=$TransmissionType&latency=$LatencyMicroseconds&timeout=$TimeoutMicroseconds"
-    $listenerArguments = @(
-        '-y',
-        '-i', $listenerUrl,
-        '-c', 'copy', $OutputPath
-    )
-
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = 'ffmpeg'
-    foreach ($argumentValue in $listenerArguments) { $startInfo.ArgumentList.Add($argumentValue) }
-    $startInfo.RedirectStandardError = $true
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.UseShellExecute = $false
-
-    $listenerProcess = [System.Diagnostics.Process]::new()
-    $listenerProcess.StartInfo = $startInfo
-
-    $stderrTailBuffer = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
-    $errorSubscription = Register-ObjectEvent -InputObject $listenerProcess -EventName ErrorDataReceived -Action {
-        if ($EventArgs.Data) {
-            $null = $Event.MessageData.Buffer.Add($EventArgs.Data)
-            while ($Event.MessageData.Buffer.Count -gt $Event.MessageData.MaxLines) {
-                $Event.MessageData.Buffer.RemoveAt(0)
-            }
-        }
-    } -MessageData ([PSCustomObject]@{ Buffer = $stderrTailBuffer; MaxLines = $MaxStderrTailLines })
-
-    $listenerProcess.Start() | Out-Null
-    $listenerProcess.BeginErrorReadLine()
-    $listenerProcess.BeginOutputReadLine()
-
-    Add-Member -InputObject $listenerProcess -MemberType NoteProperty -Name 'StderrTailLines' -Value $stderrTailBuffer
-    Add-Member -InputObject $listenerProcess -MemberType NoteProperty -Name 'ErrorSubscriptionId' -Value $errorSubscription.Id
-
-    return $listenerProcess
-}
-
-function Stop-SrtListener {
-    <#
-    .SYNOPSIS
-    Stops an SRT listener process returned by Start-SrtListener, drains its outstanding
-    async stderr, and unregisters the stderr event subscription.
-
-    .NOTES
-    The parameterless WaitForExit() is load-bearing, not defensive noise. WaitForExit(ms)
-    returning $true only means the PROCESS is gone -- it explicitly does NOT guarantee
-    the async ErrorDataReceived handlers have finished draining the pipe. Only the
-    parameterless overload waits for that. Since the single most valuable line in the
-    receiver's stderr is its LAST one (the terminal `Lsize=` muxing summary that says how
-    many bytes it actually committed), skipping this drain would lose precisely the
-    witness Start-SrtListener now exists to retain -- intermittently, which is the worst
-    possible way to lose it. It is bounded here because the process is already confirmed
-    exited before it is called.
-    #>
-    param(
-        [Parameter(Mandatory)] [System.Diagnostics.Process] $Process
-    )
-
-    try {
-        if (-not $Process.HasExited) {
-            try {
-                $Process.Kill($true)
-                $Process.WaitForExit(5000) | Out-Null
-            } catch {
-                # Process already exited between the check and the kill — not an error.
-            }
-        }
-        # Flush any stderr still in flight before the subscription goes away.
-        try { $Process.WaitForExit() } catch { }
-    } finally {
-        if ($Process.PSObject.Properties.Name -contains 'ErrorSubscriptionId' -and $Process.ErrorSubscriptionId) {
-            Unregister-Event -SubscriptionId $Process.ErrorSubscriptionId -ErrorAction SilentlyContinue
-        }
+    $range = Read-FileByteRange -Path $Path -StartOffset $StartOffset -Length $Length
+    for ($offset = 0; $offset + 2 -lt $range.BytesRead; $offset += $script:TransportStreamPacketSizeBytes) {
+        (($range.Buffer[$offset + 1] -band 0x1F) -shl 8) -bor $range.Buffer[$offset + 2]
     }
 }
 
@@ -347,9 +236,12 @@ function Test-DeliveredPrefixIntact {
     runs a timed loop, so it stops on a different chunk count run to run), which is exactly
     why the failure count wandered between 1 and 3 on an idle box with no code change.
 
-    This function still fails loudly on real under-delivery: anything beyond the measured
-    2-packet tolerance is a genuine byte-loss finding and throws, and a substantiality
-    guard stops the check from passing vacuously on a trivially short range.
+    Sweeping 150 cut points of two samples through that local remux showed what is missing:
+    one to three packets, always the stream tables PAT, PMT and SDT that the muxer had not
+    repeated yet, never a video packet, with the same number of video frames in and out. So
+    this function looks at the missing packets instead of counting bytes: a single missing
+    media packet is under-delivery and throws. A substantiality guard stops the check from
+    passing vacuously on a trivially short range.
 
     .PARAMETER ExpectedDeliveredLength
     The source-file length the receiver was expected to have fully drained (e.g. the old
@@ -364,15 +256,16 @@ function Test-DeliveredPrefixIntact {
         [Parameter(Mandatory)] [string] $SourcePath,
         [Parameter(Mandatory)] [string] $ReceivedPath,
         [Parameter(Mandatory)] [long] $ExpectedDeliveredLength,
-        [int] $ContainerFramingToleranceBytes = $script:MaximumContainerFramingTailBytes,
         [int] $MinimumComparedLengthBytes = 18800
     )
 
     $receivedLength = (Get-Item -LiteralPath $ReceivedPath).Length
     $shortfallBytes = $ExpectedDeliveredLength - $receivedLength
 
-    if ($shortfallBytes -gt $ContainerFramingToleranceBytes) {
-        throw "Test-DeliveredPrefixIntact: UNDER-DELIVERY -- received $receivedLength bytes but expected $ExpectedDeliveredLength ($shortfallBytes bytes short, tolerance is $ContainerFramingToleranceBytes = $($ContainerFramingToleranceBytes / $script:TransportStreamPacketSizeBytes) TS packets of container framing). This exceeds anything an ffmpeg -c copy re-frame can account for and is a genuine byte-loss finding. Source '$SourcePath', received '$ReceivedPath'."
+    $missingPacketIds = if ($shortfallBytes -gt 0) { Get-PacketId -Path $SourcePath -StartOffset $receivedLength -Length $shortfallBytes } else { @() }
+    $missingMediaPacketCount = @($missingPacketIds | Where-Object { $_ -notin $script:StreamTablePacketIds }).Count
+    if ($missingMediaPacketCount -gt 0) {
+        throw "Test-DeliveredPrefixIntact: UNDER-DELIVERY -- received $receivedLength bytes but expected $ExpectedDeliveredLength ($shortfallBytes bytes short), and $missingMediaPacketCount of the missing TS packets carry media. An ffmpeg -c copy re-frame only leaves out tables, so this is a genuine byte-loss finding. Source '$SourcePath', received '$ReceivedPath'."
     }
 
     if ($shortfallBytes -lt 0) {
@@ -414,7 +307,7 @@ function Invoke-FfmpegSrtFailureCapture {
     packet to the muxer: I/O error" / "Task finished with error code: -5 (I/O error)".
     #>
     param(
-        [int] $Port = (Get-Random -Minimum 20000 -Maximum 40000),
+        [int] $Port = (Get-FreeRelayPort),
         [int] $SampleDurationSeconds = 20,
         [int] $ChunkPacketCount = 10,
         [int] $FeedIntervalMilliseconds = 100,
@@ -536,16 +429,6 @@ function Invoke-FfmpegSrtFailureCapture {
         }
     }
 }
-
-# An ffmpeg -c copy demux/remux hop does not re-emit the trailing TS container-framing
-# packets when the input's cut point does not align with the muxer's output framing. This
-# bound was MEASURED, not assumed: sweeping 61 consecutive 188-aligned cut points of the
-# test sample through a pure local ffmpeg -c copy remux (no pusher, no SRT) lost 0 bytes at
-# 42 of them, 188 bytes (1 packet) at 11, and 376 bytes (2 packets) at 8 -- never more than
-# 2 packets, never negative, and always with an IDENTICAL elementary-stream packet count
-# (783 video packets in and out), i.e. zero media content lost. See
-# .planning/debug/rotation-byte-equality-blind-helper.md for the full measurements.
-$script:MaximumContainerFramingTailBytes = 2 * $script:TransportStreamPacketSizeBytes   # 376
 
 function Read-FileByteRange {
     <#
@@ -766,6 +649,8 @@ function New-TestTunedPusherCopy {
         [Parameter(Mandatory)] [int] $RelayPort,
         [Parameter(Mandatory)] [string] $StateFilePath,
         [string] $RelayHost = '127.0.0.1',
+        # 'confirmed' callers start a Start-FakeDeliveryReceiver instead of an SRT listener.
+        [ValidateSet('srt', 'tcp', 'confirmed')] [string] $RelayProtocol = 'srt',
         [double] $TargetLowSeconds = 1,
         [double] $TargetHighSeconds = 2,
         [int] $PollIntervalMilliseconds = 150,
@@ -774,6 +659,8 @@ function New-TestTunedPusherCopy {
         [double] $GrowthStallSustainedWindowSeconds,
         [double] $GrowthStallDegradedWindowSeconds,
         [double] $CatchUpMultiplier,
+        # An absolute cap instead of the multiplier; 0 = off, whatever the live .env says.
+        [long] $SendCeilingBytesPerSecond = 0,
         # Task 2 (CHUR-01, 15-01): opt-in override for the EWMA record-rate estimator's
         # time constant (production default 30.0s, GROWTH_RATE_SMOOTHING_SECONDS). A
         # short-lived test's pre-Draining streaming phase (a handful of seconds) is far
@@ -856,8 +743,8 @@ function New-TestTunedPusherCopy {
     # red). The transport knobs below are pinned to the SRT-listener defaults for the
     # same reason -- a live .env tuning SRT_MAXBW/SEND_CEILING/Tier-1 options must not
     # silently re-shape what a pacing or byte-continuity test measures.
-    $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'relayProtocol' -ValueLiteral "'srt'"
-    $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'absoluteSendCeilingBytesPerSecond' -ValueLiteral 0
+    $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'relayProtocol' -ValueLiteral "'$RelayProtocol'"
+    $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'absoluteSendCeilingBytesPerSecond' -ValueLiteral $SendCeilingBytesPerSecond
     $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'srtMaxBandwidthBytesPerSecond' -ValueLiteral 0
     $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'srtSendBufferBytes' -ValueLiteral 0
     $pusherSource = Set-TunedPusherVariable -Source $pusherSource -VariableName 'srtFlightFlagSizeBytes' -ValueLiteral 0
@@ -967,28 +854,20 @@ function Start-ValidMpegtsGrowthWriter {
     Moved here from Integration.KillAndResume.Tests.ps1 (Phase 3, 03-04) so a
     second integration file (Plan 05) can reuse it without duplicating logic.
 
-    .PARAMETER PauseAfterSeconds
-    Optional pause-not-stop capability (D-07/ROT-02 fixture, 03-04 Task 2): once
-    this many elapsed seconds have passed, the writer stops appending/flushing
-    bytes for -PauseDurationSeconds while keeping its FileStream handle OPEN and
-    the writer process alive (never Dispose/exit during the pause) -- proving a
-    brief growth stall does not itself terminate the writer, so a test can assert
-    the pusher does NOT declare end-of-service during a brief stall while OBS
-    liveness is forced true. Default 0 disables pausing entirely (existing callers
-    are unaffected).
+    .PARAMETER TotalDurationSeconds
+    Upper limit only. End a recording at a whole packet with Complete-ValidMpegtsGrowthWriter
+    when the test has seen what it needs; a duration would race the pusher's start.
 
-    .PARAMETER PauseDurationSeconds
-    How long the pause (no writes, handle stays open) lasts. Ignored when
-    -PauseAfterSeconds is 0.
+    .PARAMETER InitialBytes
+    Written at once before the paced writing: a backlog that exists from the start.
     #>
     param(
         [Parameter(Mandatory)] [string] $SamplePath,
         [Parameter(Mandatory)] [string] $TargetFilePath,
         [int] $IntervalMilliseconds = 300,
         [int] $ChunkSizeBytes = 18800,   # 100 * 188
-        [int] $TotalDurationSeconds = 30,
-        [double] $PauseAfterSeconds = 0,
-        [double] $PauseDurationSeconds = 0
+        [int] $TotalDurationSeconds = 600,
+        [int] $InitialBytes = 0
     )
 
     $targetDirectory = Split-Path -Parent $TargetFilePath
@@ -1007,23 +886,22 @@ param(
     [Parameter(Mandatory)] [int] $IntervalMilliseconds,
     [Parameter(Mandatory)] [int] $ChunkSizeBytes,
     [Parameter(Mandatory)] [int] $TotalDurationSeconds,
-    [double] $PauseAfterSeconds = 0,
-    [double] $PauseDurationSeconds = 0
+    [Parameter(Mandatory)] [int] $InitialBytes
 )
 $ErrorActionPreference = 'Stop'
 
 $sourceStream = [System.IO.FileStream]::new($SamplePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
 $targetStream = [System.IO.FileStream]::new($TargetFilePath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
 try {
+    $initialBuffer = New-Object byte[] $InitialBytes
+    $sourceStream.ReadExactly($initialBuffer, 0, $InitialBytes)
+    $targetStream.Write($initialBuffer, 0, $InitialBytes)
     $buffer = New-Object byte[] $ChunkSizeBytes
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    while ($stopwatch.Elapsed.TotalSeconds -lt $TotalDurationSeconds) {
-        $elapsedSeconds = $stopwatch.Elapsed.TotalSeconds
-        $withinPauseWindow = ($PauseAfterSeconds -gt 0) -and ($elapsedSeconds -ge $PauseAfterSeconds) -and ($elapsedSeconds -lt ($PauseAfterSeconds + $PauseDurationSeconds))
-        if ($withinPauseWindow) {
-            # Pause-not-stop (D-07/ROT-02 fixture): skip the write/flush entirely --
-            # the FileStream handle stays open and this process stays alive, only
-            # the file's length/LastWriteTime stop advancing for the pause window.
+    while ($stopwatch.Elapsed.TotalSeconds -lt $TotalDurationSeconds -and -not (Test-Path -LiteralPath "$PSScriptRoot/finish")) {
+        if (Test-Path -LiteralPath "$PSScriptRoot/pause") {
+            # The recorder is alive and keeps the file open; only the growth stops.
+            Set-Content -LiteralPath "$PSScriptRoot/paused" -Value ''
             Start-Sleep -Milliseconds $IntervalMilliseconds
             continue
         }
@@ -1050,8 +928,7 @@ try {
         '-IntervalMilliseconds', $IntervalMilliseconds,
         '-ChunkSizeBytes', $ChunkSizeBytes,
         '-TotalDurationSeconds', $TotalDurationSeconds,
-        '-PauseAfterSeconds', $PauseAfterSeconds,
-        '-PauseDurationSeconds', $PauseDurationSeconds
+        '-InitialBytes', $InitialBytes
     )
     $writerProcess = Start-Process -FilePath 'pwsh' -ArgumentList $processArguments -WindowStyle Hidden -PassThru
 
@@ -1061,9 +938,7 @@ try {
 function Stop-ValidMpegtsGrowthWriter {
     <#
     .SYNOPSIS
-    Stops a writer handle returned by Start-ValidMpegtsGrowthWriter (or
-    Start-SecondValidMpegtsRecording, same handle shape) and cleans up its
-    scratch directory. Moved here from Integration.KillAndResume.Tests.ps1
+    Kills a writer from Start-ValidMpegtsGrowthWriter and cleans up its scratch directory. Moved here from Integration.KillAndResume.Tests.ps1
     (Phase 3, 03-04).
     #>
     param([Parameter(Mandatory)] [PSCustomObject] $Writer)
@@ -1081,41 +956,39 @@ function Stop-ValidMpegtsGrowthWriter {
     }
 }
 
-function Start-SecondValidMpegtsRecording {
+function Complete-ValidMpegtsGrowthWriter {
     <#
     .SYNOPSIS
-    Thin wrapper (DRY) around Start-ValidMpegtsGrowthWriter that starts a SECOND
-    valid-MPEG-TS growth writer at a distinct rotated TargetFilePath (e.g.
-    'recording-002.ts' beside an already-running 'recording-001.ts'), simulating
-    OBS starting a new recording while the first is still open/closing. Reuses the
-    exact same real-sample-replay writer script -- no duplicated writer logic.
-
-    Because the underlying writer opens TargetFilePath with FileMode.Create at the
-    moment this is called, its LastWriteTime is naturally newer than any
-    pre-existing first-recording file as long as this is called AFTER the first
-    recording is already underway (D-02: rotation detection is a positive-signal,
-    timing-dependent check on Get-NewestMatchingRecordingFile's
-    Sort-Object LastWriteTime -Descending) -- callers do not need to manually touch
-    file timestamps.
-
-    Returns the same handle shape as Start-ValidMpegtsGrowthWriter (Process,
-    ScratchDirectory) -- stop it with the existing Stop-ValidMpegtsGrowthWriter
-    (no separate stop function needed, the shape matches exactly).
+    Ends the recording the way OBS does: the writer finishes its chunk, closes the file and
+    exits, so the file ends at a whole packet.
     #>
-    param(
-        [Parameter(Mandatory)] [string] $SamplePath,
-        [Parameter(Mandatory)] [string] $TargetFilePath,
-        [int] $IntervalMilliseconds = 300,
-        [int] $ChunkSizeBytes = 18800,
-        [int] $TotalDurationSeconds = 30,
-        [double] $PauseAfterSeconds = 0,
-        [double] $PauseDurationSeconds = 0
-    )
+    param([Parameter(Mandatory)] [PSCustomObject] $Writer)
 
-    return Start-ValidMpegtsGrowthWriter -SamplePath $SamplePath -TargetFilePath $TargetFilePath `
-        -IntervalMilliseconds $IntervalMilliseconds -ChunkSizeBytes $ChunkSizeBytes `
-        -TotalDurationSeconds $TotalDurationSeconds -PauseAfterSeconds $PauseAfterSeconds `
-        -PauseDurationSeconds $PauseDurationSeconds
+    Set-Content -LiteralPath (Join-Path $Writer.ScratchDirectory 'finish') -Value ''
+    if (-not $Writer.Process.WaitForExit(60000)) { throw 'The recording writer did not finish.' }
+}
+
+function Suspend-ValidMpegtsGrowthWriter {
+    <#
+    .SYNOPSIS
+    Stops the growth while the writer stays alive with its file open. Returns once the
+    writer has confirmed the pause.
+    #>
+    param([Parameter(Mandatory)] [PSCustomObject] $Writer)
+
+    Set-Content -LiteralPath (Join-Path $Writer.ScratchDirectory 'pause') -Value ''
+    $confirmationPath = Join-Path $Writer.ScratchDirectory 'paused'
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $confirmationPath)) {
+        if ([DateTime]::UtcNow -gt $deadline) { throw 'The recording writer did not pause.' }
+        Start-Sleep -Milliseconds 50
+    }
+}
+
+function Resume-ValidMpegtsGrowthWriter {
+    param([Parameter(Mandatory)] [PSCustomObject] $Writer)
+
+    Remove-Item -LiteralPath (Join-Path $Writer.ScratchDirectory 'pause')
 }
 
 function New-StdinStallStandinFfmpeg {
@@ -1130,7 +1003,7 @@ function New-StdinStallStandinFfmpeg {
     forward argv unless told to) and always runs this fixed stand-in script instead, so
     no real ffmpeg/SRT chain is ever involved in these tests.
 
-    The stand-in holds its own stdin UNDRAINED for InitialStallSeconds (or forever, when
+    The stand-in holds its own stdin UNDRAINED until ReleaseFilePath exists (or forever, when
     its attempt number is listed in StallForeverOnAttempts) -- since nothing reads the
     redirected pipe, the OS pipe buffer genuinely fills and a large-enough
     Write-FfmpegStdin call genuinely times out exactly like a real backed-up/hung peer,
@@ -1151,7 +1024,7 @@ function New-StdinStallStandinFfmpeg {
     param(
         [Parameter(Mandatory)] [string] $ScratchDirectory,
         [Parameter(Mandatory)] [string] $ReceivedFilePath,
-        [double] $InitialStallSeconds = 0,
+        [string] $ReleaseFilePath,
         [string] $AttemptCounterFilePath,
         [int[]] $StallForeverOnAttempts = @()
     )
@@ -1164,7 +1037,7 @@ function New-StdinStallStandinFfmpeg {
     $standinScriptContent = @'
 param(
     [Parameter(Mandatory)] [string] $ReceivedFilePath,
-    [double] $InitialStallSeconds = 0,
+    [string] $ReleaseFilePath = $null,
     [string] $AttemptCounterFilePath = $null,
     [int[]] $StallForeverOnAttempts = @()
 )
@@ -1183,7 +1056,7 @@ if ($AttemptCounterFilePath) {
 $outStream = [System.IO.File]::Open($ReceivedFilePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
 try {
     $outStream.Seek(0, [System.IO.SeekOrigin]::End) | Out-Null
-    if ($InitialStallSeconds -gt 0) { Start-Sleep -Seconds $InitialStallSeconds }
+    while ($ReleaseFilePath -and -not (Test-Path -LiteralPath $ReleaseFilePath)) { Start-Sleep -Milliseconds 50 }
     if ($StallForeverOnAttempts -contains $attemptNumber) {
         # A permanently unresponsive peer: the process stays ALIVE (never exits) but
         # never reads stdin again -- every subsequent write stays stalled until the
@@ -1213,12 +1086,13 @@ try {
     # for EVERY attempt, not just the intended one).
     $stallForeverArgument = if ($StallForeverOnAttempts.Count -gt 0) { "-StallForeverOnAttempts $([string]::Join(' ', $StallForeverOnAttempts))" } else { '' }
     $attemptCounterArgument = if ($AttemptCounterFilePath) { "-AttemptCounterFilePath `"$AttemptCounterFilePath`"" } else { '' }
+    $releaseArgument = if ($ReleaseFilePath) { "-ReleaseFilePath `"$ReleaseFilePath`"" } else { '' }
     $wrapperPath = Join-Path $ScratchDirectory ("standin-{0}.cmd" -f ([Guid]::NewGuid()))
     # A .cmd wrapper deliberately IGNORES its own argv (the ffmpeg-shaped args
     # Start-FfmpegProcess always appends) -- Windows' CreateProcess launches a .bat/.cmd
     # target via cmd.exe even with UseShellExecute=false, so this is directly usable as
     # -FfmpegPath without any real ffmpeg binary involved.
-    $wrapperContent = "@echo off`r`npwsh -NoProfile -NonInteractive -File `"$standinScriptPath`" -ReceivedFilePath `"$ReceivedFilePath`" -InitialStallSeconds $InitialStallSeconds $attemptCounterArgument $stallForeverArgument`r`n"
+    $wrapperContent = "@echo off`r`npwsh -NoProfile -NonInteractive -File `"$standinScriptPath`" -ReceivedFilePath `"$ReceivedFilePath`" $releaseArgument $attemptCounterArgument $stallForeverArgument`r`n"
     Set-Content -LiteralPath $wrapperPath -Value $wrapperContent -Encoding ascii
 
     return [PSCustomObject]@{
@@ -1281,4 +1155,13 @@ function New-FakePusherProcess {
     return $fakePusherProcess
 }
 
-Export-ModuleMember -Function New-SampleMpegtsFile, Start-SyntheticMpegtsWriter, Stop-SyntheticMpegtsWriter, Start-SrtListener, Stop-SrtListener, Read-FileByteRange, Get-ByteRangeComparison, Test-ByteRangeEquality, Test-DeliveredPrefixIntact, Invoke-FfmpegSrtFailureCapture, New-TestTunedPusherCopy, Start-ValidMpegtsGrowthWriter, Stop-ValidMpegtsGrowthWriter, Start-SecondValidMpegtsRecording, New-StdinStallStandinFfmpeg, New-FakePusherProcess
+Export-ModuleMember -Function @(
+    'New-SampleMpegtsFile', 'Start-SyntheticMpegtsWriter', 'Stop-SyntheticMpegtsWriter'
+    'Read-FileByteRange', 'Get-ByteRangeComparison', 'Test-ByteRangeEquality', 'Test-DeliveredPrefixIntact'
+    'Invoke-FfmpegSrtFailureCapture', 'New-TestTunedPusherCopy', 'New-StdinStallStandinFfmpeg', 'New-FakePusherProcess'
+    'Start-ValidMpegtsGrowthWriter', 'Stop-ValidMpegtsGrowthWriter', 'Complete-ValidMpegtsGrowthWriter'
+    'Suspend-ValidMpegtsGrowthWriter', 'Resume-ValidMpegtsGrowthWriter'
+    'Get-FreeRelayPort', 'Start-SrtListener', 'Start-TcpListener', 'Stop-SrtListener', 'Wait-ReceiverEnd'
+    'Start-TestPusherProcess', 'Get-TestPusherLog', 'Wait-ForPusher', 'Wait-ForPusherLog', 'Get-FileLength'
+    'Stop-TestPusherProcess', 'Remove-TestPusher'
+)

@@ -2,6 +2,11 @@
 .SYNOPSIS
 Operator command: cut the stream NOW, accepting the lost backlog.
 
+WITH RELAY_PROTOCOL=confirmed THIS IS "SKIP TO LIVE": what the VPS does not have yet is
+dropped, and the pusher starts again at the live edge of the recording. YouTube still plays
+what the VPS already has; to stop that too, use Stop now (stop.ps1 -Now). The rest of this
+header describes the older transports, where a cut leaves streaming stopped.
+
 THE DIFFERENCE FROM stop.ps1, WHICH IS THE WHOLE POINT OF HAVING BOTH. Stop is
 "the service is over": it flips the flag to 'stopped', the running pusher reads that
 as an explicit end-of-service, drains every byte already on disk to the relay, and
@@ -43,6 +48,66 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib/Logging.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/ControlFlag.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/PusherProcess.psm1')
+Import-Module (Join-Path $PSScriptRoot 'lib/Config.psm1')
+Import-Module (Join-Path $PSScriptRoot 'lib/DeliveryMarkers.psm1')
+Import-Module (Join-Path $PSScriptRoot 'lib/SupervisorSingleInstance.psm1')
+
+function Test-ConfirmedTransport {
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] [string] $ScriptRoot)
+
+    return (Read-PusherConfig -Path (Join-Path $ScriptRoot '.env')).RelayProtocol -eq 'confirmed'
+}
+
+function Test-PusherGone {
+    <#
+    .SYNOPSIS
+    Waits up to 5 s for the killed pusher to let go of its per-install mutex. $false means a
+    pusher still runs: a non-elevated console cannot see or kill one started by the task.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param([Parameter(Mandatory)] [string] $ScriptRoot)
+
+    $mutexName = Get-SupervisorSingleInstanceMutexName -ScriptRoot $ScriptRoot -Role 'Pusher'
+    foreach ($attempt in 1..100) {
+        if (-not (Test-SingleInstanceMutexHeld -MutexName $mutexName)) { return $true }
+        Start-Sleep -Milliseconds 50
+    }
+    return $false
+}
+
+function Invoke-SkipToLiveCut {
+    <#
+    .SYNOPSIS
+    The cut for RELAY_PROTOCOL=confirmed. The request is written before the kill and the
+    control flag never says 'stopped', so no failure in here can end the stream: the
+    supervisor relaunches the pusher, which finds the request.
+
+    If a pusher survives, the request is withdrawn. Left behind, it would throw away unsent
+    video at some later restart.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $ControlFilePath,
+        [Parameter(Mandatory)] [string] $ScriptRoot
+    )
+
+    $stateDirectory = Join-Path $ScriptRoot 'state'
+    $isPusherGone = $false
+    try {
+        Set-DeliveryMarker -StateDirectory $stateDirectory -Kind SkipToLive
+        Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'streaming'
+        Stop-PusherProcesses -ScriptRoot $ScriptRoot | Out-Null
+        $isPusherGone = Test-PusherGone -ScriptRoot $ScriptRoot
+    } finally {
+        if (-not $isPusherGone) { Clear-DeliveryMarker -StateDirectory $stateDirectory -Kind SkipToLive }
+    }
+    if (-not $isPusherGone) { throw 'Skip to live failed: the pusher could not be stopped. Nothing was skipped and it keeps sending. Use the dashboard or an elevated console.' }
+
+    Write-Log -Level Warning -Message 'Skip to live: the unsent part is dropped, the supervisor starts the pusher again at the live edge.'
+}
 
 function Stop-PusherProcesses {
     <#
@@ -88,7 +153,8 @@ function Stop-PusherProcesses {
 function Invoke-Cut {
     <#
     .SYNOPSIS
-    Sets desired=stopped, THEN kills the running pusher. Returns 0 -- a cut that found
+    With RELAY_PROTOCOL=confirmed: Skip to live (Invoke-SkipToLiveCut). Otherwise sets
+    desired=stopped, THEN kills the running pusher. Returns 0 -- a cut that found
     no pusher to kill is still a successful cut (the flag is written either way), so
     pressing Cut twice, or pressing it when nothing is running, is safe and reports
     success rather than an error the operator would have to interpret mid-incident.
@@ -102,6 +168,11 @@ function Invoke-Cut {
         [Parameter(Mandatory)] [string] $ControlFilePath,
         [Parameter(Mandatory)] [string] $ScriptRoot
     )
+
+    if (Test-ConfirmedTransport -ScriptRoot $ScriptRoot) {
+        Invoke-SkipToLiveCut -ControlFilePath $ControlFilePath -ScriptRoot $ScriptRoot
+        return 0
+    }
 
     # FIRST, always. See this file's header: everything about the correctness of a cut
     # is in the fact that this line has already run by the time the kill lands.

@@ -19,11 +19,14 @@ interface ScreenshotFrameProps {
 // it is presenting a screen, and the captured dashboard is dark-only, so
 // this deliberately does not use theme tokens (bg-background would flip
 // white in the light theme).
+//
+// The vertical padding is room for the tilt: a tall picture leans past its own box and would
+// cover the caption, which says that the picture is from a test run.
 export default function ScreenshotFrame({ children }: ScreenshotFrameProps) {
   const { elementRef, transform } = usePointerTilt<HTMLDivElement>()
 
   return (
-    <div className="[perspective:1600px]">
+    <div className="motion-safe:py-[5%] [perspective:1600px]">
       <div
         ref={elementRef}
         style={transform ? { transform } : undefined}

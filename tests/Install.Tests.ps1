@@ -372,6 +372,15 @@ Describe 'install.ps1' -Tag 'Quick' {
             $script:capturedAction.WorkingDirectory | Should -Be $TestDrive
         }
 
+        It 'the action Arguments string is byte-identical to the pre-261206-kkm text (no script arguments are ever appended to the supervisor task)' {
+            $script:capturedAction = $null
+            Mock Register-ScheduledTask -MockWith { $script:capturedAction = $Action }
+
+            Register-SupervisorScheduledTask -ScriptRoot $TestDrive -OperatorUserName 'TESTPC\operator'
+
+            $script:capturedAction.Arguments | Should -BeExactly ('-ExecutionPolicy Bypass -NoProfile -File "{0}"' -f (Join-Path $TestDrive 'supervisor.ps1'))
+        }
+
         It 'uses a boot trigger plus an offset-free daily 04:05 watchdog trigger' {
             Register-SupervisorScheduledTask -ScriptRoot $TestDrive -OperatorUserName 'TESTPC\operator'
 
@@ -537,6 +546,10 @@ Describe 'install.ps1' -Tag 'Quick' {
             Mock Get-ScheduledTask { $null }
             Mock Register-ScheduledTask { }
 
+            # No test in this Context may read the operator's real .env.
+            $script:TunnelSettings = [pscustomobject]@{ VpsHost = '203.0.113.20'; VpsUser = 'relay'; SshPort = 22; LocalPort = 9000; RemotePort = 9001; IdentityFile = 'C:\keys\tunnel'; InterfaceAlias = 'Ethernet 2'; RelayProtocol = 'confirmed' }
+            Mock Read-TunnelSettings { $script:TunnelSettings }
+
             # The guard added for QH6-01 requires the tunnel helper script to exist
             # before a task is registered -- seed a trivial stub at the exact path
             # Register-TunnelScheduledTask builds so the 6 pre-existing tests below
@@ -660,6 +673,69 @@ Describe 'install.ps1' -Tag 'Quick' {
             $script:capturedWarning | Should -Match 'no.*Scheduled Task.*registered|no Scheduled Task was registered'
             $script:capturedWarning | Should -Match 'does not ship'
             $script:capturedWarning | Should -Match 'directly reachable'
+        }
+
+        It 'reads the tunnel target from the .env under the ScriptRoot PARAMETER, not the module script root (261206-kkm D-02)' {
+            Register-TunnelScheduledTask -ScriptRoot $TestDrive | Out-Null
+
+            Should -Invoke Read-TunnelSettings -Times 1 -Exactly -ParameterFilter {
+                $EnvFilePath -eq (Join-Path $TestDrive '.env')
+            }
+        }
+
+        Context 'what is refused, and what is only warned about' {
+
+            BeforeEach {
+                $script:loggedEntries = [System.Collections.Generic.List[object]]::new()
+                Mock Write-Log { $script:loggedEntries.Add([pscustomobject]@{ Level = $Level; Message = $Message }) }
+            }
+
+            It 'registers the script without arguments, because it reads .env itself' {
+                $script:capturedAction = $null
+                Mock Register-ScheduledTask -MockWith { $script:capturedAction = $Action }
+
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $true
+
+                $script:capturedAction.Arguments | Should -BeExactly ('-ExecutionPolicy Bypass -NoProfile -File "{0}"' -f (Join-Path $TestDrive 'tools/bin/tcp-relay-tunnel.ps1'))
+            }
+
+            It 'missing or invalid settings -> nothing registered, exactly $false, the reason in one Error' {
+                Mock Read-TunnelSettings { throw "The tunnel is not configured. Add to '.env':`nTUNNEL_VPS_PORT=<ssh port>" }
+
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $false
+
+                Should -Invoke Register-ScheduledTask -Times 0 -Exactly
+                @($script:loggedEntries | Where-Object { $_.Level -eq 'Error' -and $_.Message -match 'TUNNEL_VPS_PORT=' }).Count | Should -Be 1
+            }
+
+            It 'no adapter with RELAY_PROTOCOL=<Protocol> -> registered: <IsRegistered>' -ForEach @(
+                @{ Protocol = 'confirmed'; IsRegistered = $false; Level = 'Error' }
+                @{ Protocol = 'tcp'; IsRegistered = $true; Level = 'Warning' }
+            ) {
+                $script:TunnelSettings.InterfaceAlias = ''
+                $script:TunnelSettings.RelayProtocol = $Protocol
+
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $IsRegistered
+
+                Should -Invoke Register-ScheduledTask -Times ([int] $IsRegistered) -Exactly
+                $expectedLevel = $Level
+                @($script:loggedEntries | Where-Object { $_.Level -eq $expectedLevel -and $_.Message -match 'TUNNEL_INTERFACE_ALIAS is blank' }).Count | Should -Be 1
+            }
+
+            It 'no key file -> registered with a Warning' {
+                $script:TunnelSettings.IdentityFile = ''
+
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $true
+
+                @($script:loggedEntries | Where-Object { $_.Level -eq 'Warning' -and $_.Message -match 'TUNNEL_SSH_IDENTITY_FILE' }).Count | Should -Be 1
+            }
+
+            It 'the tunnel helper script missing -> exactly $true (an expected skip) and nothing registered' {
+                Remove-Item -LiteralPath (Join-Path $TestDrive 'tools/bin/tcp-relay-tunnel.ps1') -Force
+
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $true
+                Should -Invoke Register-ScheduledTask -Times 0 -Exactly
+            }
         }
     }
 
@@ -829,7 +905,7 @@ Describe 'install.ps1' -Tag 'Quick' {
 
         BeforeEach {
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Register-TunnelScheduledTask { }
+            Mock Register-TunnelScheduledTask { $true }
             Mock Set-VpsRoutePersistent { }
         }
 
@@ -860,6 +936,16 @@ Describe 'install.ps1' -Tag 'Quick' {
             Should -Invoke Register-TunnelScheduledTask -Times 1 -Exactly
             Should -Invoke Set-VpsRoutePersistent -Times 1 -Exactly
         }
+
+        It 'returns 1 and never persists the route when Register-TunnelScheduledTask refuses (returns $false) (261206-kkm D-02, D-05)' {
+            Mock Test-IsElevatedProcess { $true }
+            Mock Register-TunnelScheduledTask { $false }
+
+            Invoke-TunnelRegistration | Should -Be 1
+
+            Should -Invoke Register-TunnelScheduledTask -Times 1 -Exactly
+            Should -Invoke Set-VpsRoutePersistent -Times 0 -Exactly
+        }
     }
 
     Context 'Initialize-PusherEnvFile (first-run .env copy)' {
@@ -881,7 +967,32 @@ Describe 'install.ps1' -Tag 'Quick' {
             Initialize-PusherEnvFile -ScriptRoot $script:EnvTestRoot
 
             Test-Path -LiteralPath (Join-Path $script:EnvTestRoot '.env') | Should -BeTrue
-            (Get-Content -LiteralPath (Join-Path $script:EnvTestRoot '.env') -Raw) | Should -Be $exampleContent
+            @(Get-Content -LiteralPath (Join-Path $script:EnvTestRoot '.env')) | Should -Be @('RELAY_HOST=127.0.0.1', 'RELAY_PROTOCOL=confirmed')
+        }
+
+        It 'a new .env says confirmed exactly once, whatever the template says' {
+            [System.IO.File]::WriteAllText((Join-Path $script:EnvTestRoot '.env.example'), "# RELAY_PROTOCOL= is explained here`r`nRELAY_PROTOCOL=tcp`r`nRELAY_PORT=9000`r`n")
+
+            Initialize-PusherEnvFile -ScriptRoot $script:EnvTestRoot
+
+            $envPath = Join-Path $script:EnvTestRoot '.env'
+            (Read-PusherConfig -Path $envPath).RelayProtocol | Should -BeExactly 'confirmed'
+            @(Get-Content -LiteralPath $envPath | Where-Object { $_ -match '^RELAY_PROTOCOL=' }).Count | Should -Be 1
+            @(Get-Content -LiteralPath $envPath)[0] | Should -Match 'is explained here'
+        }
+
+        It 'an existing .env without RELAY_PROTOCOL stays on tcp, untouched, with a warning' {
+            $envPath = Join-Path $script:EnvTestRoot '.env'
+            [System.IO.File]::WriteAllText($envPath, "RELAY_HOST=203.0.113.9`n")
+            $script:capturedWarning = $null
+            Mock Write-Log { }
+            Mock Write-Log -ParameterFilter { $Level -eq 'Warning' } -MockWith { $script:capturedWarning = $Message }
+
+            Initialize-PusherEnvFile -ScriptRoot $script:EnvTestRoot
+
+            [System.IO.File]::ReadAllText($envPath) | Should -BeExactly "RELAY_HOST=203.0.113.9`n"
+            (Read-PusherConfig -Path $envPath).RelayProtocol | Should -BeExactly 'tcp'
+            $script:capturedWarning | Should -Match "stays on 'tcp'"
         }
 
         It 'skips the copy and never overwrites an existing operator .env' {

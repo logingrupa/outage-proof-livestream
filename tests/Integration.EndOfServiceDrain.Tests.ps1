@@ -23,94 +23,6 @@ BeforeAll {
     $script:ControlFlagModulePath = Join-Path $script:RepoRootPath 'lib/ControlFlag.psm1'
     $script:StatsStoreModulePath  = Join-Path $script:RepoRootPath 'lib/StatsStore.psm1'
     $script:TestHelpersModulePath = Join-Path $PSScriptRoot 'TestHelpers.psm1'
-
-    function Start-TestPusherProcess {
-        param([Parameter(Mandatory)] [string] $PusherScriptPath)
-
-        $stdoutPath = [System.IO.Path]::GetTempFileName()
-        $stderrPath = [System.IO.Path]::GetTempFileName()
-        $processHandle = Start-Process -FilePath 'pwsh' `
-            -ArgumentList @('-NoProfile', '-File', $PusherScriptPath) `
-            -WorkingDirectory $script:RepoRootPath -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-
-        return @{ Process = $processHandle; StdOutPath = $stdoutPath; StdErrPath = $stderrPath }
-    }
-
-    function Wait-ForFileToExist {
-        param([Parameter(Mandatory)] [string] $Path, [int] $TimeoutMilliseconds = 15000)
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            if (Test-Path -LiteralPath $Path) { return $true }
-            Start-Sleep -Milliseconds 100
-        }
-        return $false
-    }
-
-    function Wait-ForFileLength {
-        param(
-            [Parameter(Mandatory)] [string] $Path,
-            [Parameter(Mandatory)] [long] $MinimumLength,
-            [int] $TimeoutMilliseconds = 20000
-        )
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            $currentLength = (Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue).Length
-            if ($currentLength -and $currentLength -ge $MinimumLength) { return $true }
-            Start-Sleep -Milliseconds 100
-        }
-        return $false
-    }
-
-    function Wait-ForProcessExit {
-        param([Parameter(Mandatory)] [System.Diagnostics.Process] $Process, [int] $TimeoutMilliseconds = 30000)
-        return $Process.WaitForExit($TimeoutMilliseconds)
-    }
-
-    function Wait-ForLogText {
-        <#
-        .SYNOPSIS
-        Waits until Path's content contains Pattern -- used as the "pusher has genuinely
-        started" readiness signal in scenarios where state/offset.json itself cannot be
-        trusted as that signal: when the relay stand-in never drains anything from the
-        very first launch (by design, simulating a relay that is already down),
-        Save-PusherOffset never runs and offset.json legitimately never appears until
-        AFTER the first successful write, which in those scenarios only happens post-
-        reconnect. Waiting on the process's own stdout log instead observes readiness
-        directly, with no dependency on any write ever succeeding.
-        #>
-        param(
-            [Parameter(Mandatory)] [string] $Path,
-            [Parameter(Mandatory)] [string] $Pattern,
-            [int] $TimeoutMilliseconds = 15000
-        )
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-            if ($content -and $content -match $Pattern) { return $true }
-            Start-Sleep -Milliseconds 150
-        }
-        return $false
-    }
-
-    function Stop-ProcessTree {
-        <#
-        .SYNOPSIS
-        Kills ProcessId and its ENTIRE descendant tree (taskkill /T) -- Scenario 2 uses
-        the same .cmd-wrapped pwsh stand-in "ffmpeg" fixture as
-        Integration.SrtBackpressure.Tests.ps1 (New-StdinStallStandinFfmpeg); killing only
-        the top PID leaves the cmd.exe host (and its own pwsh grandchild, if one is still
-        mid-launch) orphaned and holding an open file handle, which then breaks Pester's
-        own TestDrive cleanup with a "file in use" error.
-        #>
-        param([Parameter(Mandatory)] [int] $ProcessId)
-
-        try {
-            & taskkill.exe /PID $ProcessId /T /F 2>&1 | Out-Null
-        } catch {
-            # Best-effort cleanup only -- never fail a test on a cleanup-path error.
-        }
-    }
 }
 
 Describe 'Front C: end-of-service drain reconnects through a relay drop and finishes the backlog (260718-j58)' -Tag 'Integration' {
@@ -169,6 +81,7 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
         $receivedPath  = Join-Path $testWorkDirectory 'received.ts'
         $statePath     = Join-Path $testWorkDirectory 'offset.json'
         $controlPath   = Join-Path $testWorkDirectory 'control.json'
+        $statsPath     = Join-Path $testWorkDirectory 'stats.json'
         $attemptCounterPath = Join-Path $testWorkDirectory 'attempt-counter.txt'
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 20 -VideoSize '320x240' -FrameRate 25 | Out-Null
 
@@ -177,35 +90,31 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
 
-        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath `
-            -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 40
+        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
 
-        # CatchUpMultiplier pinned generously large (Task 4 hardening): the cold-start
-        # EWMA growth-rate estimate (Update-GrowthRateWindow) is sensitive to poll-timing
-        # jitter under system load and can occasionally seed an anomalously LOW rate,
-        # which -- at the production 1.5x default -- computes a catch-up cap so small
-        # the throttle sleep before the FIRST write attempt can stretch into minutes
-        # (measured directly: cap=937B/s implied a ~70s pre-write sleep). This scenario
-        # tests reconnect/give-up mechanics, not catch-up pacing, so a large multiplier
-        # keeps the cap comfortably above any transient low estimate without weakening
-        # what is actually under test.
+        # The drain holds a stall this long before it reconnects, and gives up once the drain
+        # itself is this old. So the stall has to be older than the drain, and attempt 2 needs
+        # time to start its pwsh: with 3 s a loaded machine could give up instead.
+        # The large CatchUpMultiplier takes pacing out of a test about reconnecting.
+        $drainBoundSeconds = 15
         $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RecordingFilenameGlob 'recording-*.ts' `
             -RelayPort 19996 -StateFilePath $statePath -ControlFilePath $controlPath -ObsLivenessOverrideLiteral '{ $true }' `
             -FfmpegPath $standin.WrapperPath -WatchdogTimeoutMilliseconds 300 -SrtStallToleranceSeconds 120 `
-            -EndOfServiceReconnectMaxDurationSeconds 3 -EndOfServiceReconnectMaxAttempts 50 `
+            -EndOfServiceReconnectMaxDurationSeconds $drainBoundSeconds -EndOfServiceReconnectMaxAttempts 50 `
             -BackoffBaseMilliseconds 100 -BackoffCeilingMilliseconds 400 -CatchUpMultiplier 1000
 
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 500
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForLogText -Path $pusherHandle.StdOutPath -Pattern 'Following recording file' -TimeoutMilliseconds 15000) |
-                Should -BeTrue -Because 'the pusher must have genuinely started -- offset.json itself cannot be trusted as the readiness signal here, since attempt 1 never drains anything'
-
-            # Let a real backlog accumulate on disk while the relay stand-in is down
-            # (attempt 1 never drains, so nothing is accepted yet).
-            Start-Sleep -Seconds 5
+            # Nothing is accepted while the stand-in is down, so offset.json cannot show that the
+            # pusher runs; its own report of the stall does.
+            Wait-ForPusherLog -Pusher $pusherHandle -Pattern 'SRT send buffer backpressure -- holding the session'
+            $stallSeenEpochSeconds = (Read-PusherStats -StatsFilePath $statsPath).updatedEpochSeconds
+            Wait-ForPusher -Pusher $pusherHandle -What 'a stall well older than the drain will be' -Condition {
+                $stats = Read-PusherStats -StatsFilePath $statsPath
+                $stats -and ($stats.updatedEpochSeconds - $stallSeenEpochSeconds) -ge 5
+            }
             $lengthBeforeStop = (Get-Item -LiteralPath $recordingPath).Length
             $lengthBeforeStop | Should -BeGreaterThan 0
 
@@ -215,8 +124,7 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
 
             # THE RELAY RECOVERS during the drain -- attempt 2 (triggered once the
             # drain's own small duration bound is reached) drains immediately.
-            $exitedCleanly = Wait-ForProcessExit -Process $pusherHandle.Process -TimeoutMilliseconds 40000
-            $exitedCleanly | Should -BeTrue -Because 'the drain must reconnect through the relay recovery and finish, not hang forever'
+            Wait-ForPusher -Pusher $pusherHandle -What 'the drain reconnects through the relay recovery and finishes' -Condition { $pusherHandle.Process.HasExited }
             $pusherHandle.Process.ExitCode | Should -Be 0 -Because 'a fully-drained finish after reconnecting through a relay drop is still a clean end-of-service'
 
             $committedState = Restore-PusherOffset -StateFilePath $statePath
@@ -230,12 +138,8 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
             Test-ByteRangeEquality -SourcePath $recordingPath -ReceivedPath $receivedPath `
                 -StartOffset 0 -Length $byteEqualityLength | Should -BeTrue -Because 'delivered bytes must be byte-exact and in order -- no skip, no reorder, no corruption from the relay drop/reconnect'
         } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-ProcessTree -ProcessId $pusherHandle.Process.Id
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -268,15 +172,12 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
 
-        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath `
-            -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 40
+        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
 
         # Small mid-stream stall tolerance keeps the pre-Draining reconnect churn fast;
         # tiny give-up bounds mean the DRAIN itself must give up quickly once entered,
         # since this relay never comes back.
-        # CatchUpMultiplier pinned generously large -- see Scenario 1's identical note
-        # (the cold-start EWMA growth-rate estimate can occasionally seed low under
-        # system load and stretch the pre-write throttle sleep to minutes).
+        # The large CatchUpMultiplier takes pacing out of the test, as in Scenario 1.
         $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RecordingFilenameGlob 'recording-*.ts' `
             -RelayPort 19997 -StateFilePath $statePath -ControlFilePath $controlPath -ObsLivenessOverrideLiteral '{ $true }' `
             -FfmpegPath $standin.WrapperPath -WatchdogTimeoutMilliseconds 300 -SrtStallToleranceSeconds 2 `
@@ -285,23 +186,17 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
 
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 500
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForLogText -Path $pusherHandle.StdOutPath -Pattern 'Following recording file' -TimeoutMilliseconds 15000) |
-                Should -BeTrue -Because 'the pusher must have genuinely started -- offset.json itself cannot be trusted as the readiness signal here, since every launch never drains anything'
-
-            # Let a real, un-deliverable backlog accumulate on disk (the relay never
-            # drains anything, so the file simply keeps growing behind the frozen offset).
-            Start-Sleep -Seconds 5
-
+            # Nothing is accepted while the stand-in is down, so offset.json cannot show that the
+            # pusher runs; its own report of the stall does.
+            Wait-ForPusherLog -Pusher $pusherHandle -Pattern 'SRT send buffer backpressure -- holding the session'
             $lengthBeforeStop = (Get-Item -LiteralPath $recordingPath).Length
             $lengthBeforeStop | Should -BeGreaterThan 0 -Because 'the writer must have produced a real backlog for this scenario to mean anything'
 
             Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'stopped'
 
-            $exitedWithinBound = Wait-ForProcessExit -Process $pusherHandle.Process -TimeoutMilliseconds 30000
-            $exitedWithinBound | Should -BeTrue -Because 'the bounded give-up ceiling must terminate the drain, never hang forever against a dead relay'
+            Wait-ForPusher -Pusher $pusherHandle -What 'the bounded give-up ends the drain against a dead relay' -Condition { $pusherHandle.Process.HasExited }
             $pusherHandle.Process.ExitCode | Should -Be 3 -Because 'a persistently-down relay must yield the honest undelivered-backlog exit code, not 0 (which would falsely claim everything was sent)'
 
             $committedState = Restore-PusherOffset -StateFilePath $statePath
@@ -310,18 +205,12 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
             # On-disk recording intact -- the source file itself is never touched/truncated.
             (Get-Item -LiteralPath $recordingPath).Length | Should -BeGreaterOrEqual $lengthBeforeStop
 
-            $stderrLog = Get-Content -LiteralPath $pusherHandle.StdErrPath -Raw -ErrorAction SilentlyContinue
-            $stdoutLog = Get-Content -LiteralPath $pusherHandle.StdOutPath -Raw -ErrorAction SilentlyContinue
-            $combinedLog = "$stdoutLog`n$stderrLog"
+            $combinedLog = Get-TestPusherLog -Pusher $pusherHandle
             $combinedLog | Should -Match 'UNDELIVERED' -Because 'the give-up terminal must log the undelivered-backlog line, not a clean-all-sent line'
             $combinedLog | Should -Not -Match 'drain complete -- stopping cleanly'
         } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-ProcessTree -ProcessId $pusherHandle.Process.Id
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -338,30 +227,17 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
         $statsPath     = Join-Path $testWorkDirectory 'stats.json'
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
 
-        # Task 2 (CHUR-01/D-02): the Draining loop now paces to the SAME ceiling dials
-        # as live streaming (CatchUpMultiplier x frozen record rate here, since
-        # SEND_CEILING_BYTES_PER_SECOND is pinned to 0/off by New-TestTunedPusherCopy)
-        # instead of blasting the backlog through unconstrained. Mid-stream ReadFast
-        # pacing (unchanged, untouched by this plan) resolves an in-band backlog back
-        # under TargetHighSeconds quickly once it starts draining -- so a backlog that
-        # only starts accumulating AFTER the pusher is already reading closes again
-        # before Stop is ever pressed, and this scenario would prove nothing. Instead
-        # the writer runs ALONE for a lead-in window BEFORE the pusher even starts,
-        # producing a real, substantial, un-sent backlog that already exists the
-        # moment the pusher opens the file -- Stop is then pressed almost immediately,
-        # so Draining inherits that backlog while it is still large, giving the
-        # ceiling gate a genuinely multi-second job with plenty of samples.
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
+        # The drain paces to the SAME ceiling dials as live streaming (CHUR-01/D-02). The
+        # recording starts with a backlog, so that the drain has several seconds of work and
+        # gives plenty of samples. It keeps growing twice as fast as the drain sends: the drain
+        # ends at the length the recording had at Stop, so neither its end nor the delay it
+        # shows may move with the file. This test failed now and then while they still did.
+        $listenPort = Get-FreeRelayPort
         $writer   = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath `
-            -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 10
+            -InitialBytes (10 * 18800)
         $listener = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
-
-        # Writer lead-in (Task 2): ~4s of solo writer activity before the pusher ever
-        # opens the file, at the writer's own known ~62,667 B/s pace, banks roughly
-        # 250KB of genuinely un-sent backlog.
-        Start-Sleep -Seconds 4
 
         # GrowthRateSmoothingSeconds 0 (Task 2): disables the 30s-tau EWMA in favor of
         # the raw window average -- this test's whole streaming phase is only a few
@@ -379,13 +255,7 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
         try {
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # Deliberately brief -- Stop must land while the lead-in backlog is still
-            # substantial, before mid-stream ReadFast/Throttle has a chance to work it
-            # back down near zero (see this scenario's own header comment above).
-            Start-Sleep -Milliseconds 500
-
+            Wait-ForPusher -Pusher $pusherHandle -What 'the first saved offset' -Condition { Test-Path -LiteralPath $statePath }
             $lengthBeforeStop = (Get-Item -LiteralPath $recordingPath).Length
 
             Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'stopped'
@@ -407,7 +277,7 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
             $drainReceivedSamples = [System.Collections.Generic.List[object]]::new()
             $drainObservedCatchUpCapUtilizationValues = [System.Collections.Generic.List[double]]::new()
             $drainStatsSnapshots = [System.Collections.Generic.List[object]]::new()
-            $drainWaitDeadlineUtc = [DateTime]::UtcNow.AddMilliseconds(60000)
+            $drainWaitDeadlineUtc = [DateTime]::UtcNow.AddSeconds(90)
             while ([DateTime]::UtcNow -lt $drainWaitDeadlineUtc -and -not $pusherHandle.Process.HasExited) {
                 $receivedLengthNow = (Get-Item -LiteralPath $receivedPath -ErrorAction SilentlyContinue).Length
                 if ($receivedLengthNow) {
@@ -424,41 +294,22 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
                 }
                 Start-Sleep -Milliseconds 300
             }
-            if (-not $pusherHandle.Process.HasExited) {
-                $pusherHandle.Process.WaitForExit(2000) | Out-Null
-            }
             $exitedCleanly = $pusherHandle.Process.HasExited
             $exitedCleanly | Should -BeTrue -Because 'a healthy end-of-service drain must still complete under the new ceiling-respecting pacing (D-02), not hang'
             $pusherHandle.Process.ExitCode | Should -Be 0
 
-            $listener.WaitForExit(8000) | Out-Null
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-
             $committedState = Restore-PusherOffset -StateFilePath $statePath
             $committedState.byteOffset | Should -BeGreaterOrEqual $lengthBeforeStop
 
-            # NOTE (mirrors Scenario 1's identical note): PendingBytes is checked
-            # against $lengthBeforeStop above, not against the stats payload's
-            # possibly-still-growing terminal fileLengthBytes -- the growth writer
-            # keeps appending for a few seconds past Stop (per its own bounded
-            # TotalDurationSeconds above), so under load a single-pass drain can
-            # legitimately complete with a small, not-yet-2-poll-stable remainder
-            # still on disk (never lost -- recoverable exactly like any other
-            # clean-finish resume). A tolerance of one writer chunk (18800 bytes)
-            # absorbs that legitimate race without weakening the load-bearing
-            # assertion above.
+            $writer.Process.HasExited | Should -BeFalse -Because 'the recording must have grown during the whole drain'
             $stats = Read-PusherStats -StatsFilePath $statsPath
             $stats | Should -Not -BeNullOrEmpty
-            $pendingAtTerminalPublish = [Math]::Max(0, [long]($stats.fileLengthBytes - $stats.offsetBytes))
-            $pendingAtTerminalPublish | Should -BeLessOrEqual 18800 -Because 'a genuinely healthy end-of-service must drain to at most one legitimate not-yet-stable trailing chunk, never a real backlog'
+            ($stats.fileLengthBytes - $stats.offsetBytes) | Should -BeIn @(0..187) -Because 'a complete drain leaves nothing pending, except part of a packet OBS was writing at Stop'
 
             # Task 2 (CHUR-01/D-02): the drain must obey the SAME ceiling dials as
             # live streaming. Measured as an OVERALL average over the whole sampled
-            # window (first sample to last), not per-consecutive-sample-pair -- the
-            # real ffmpeg SRT receiver flushes to disk in its own bursts (long flat
-            # stretches then a jump), so a per-interval rate is a noisy, receiver-side
-            # artifact unrelated to how the SENDER is paced; the whole-window average
-            # is what actually reflects the sender's ceiling. The tolerance is
+            # window (first sample to last), not per sample pair, because ffmpeg passes the
+            # stream on in bursts. The tolerance is
             # generous ON PURPOSE -- this proves the drain is CAPPED, not that it hits
             # the ceiling to the byte; an unconstrained (pre-Task-2) drain on this
             # loopback SRT path would blow past this bound by well over an order of
@@ -517,13 +368,9 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
             $distinctUpdatedEpochSecondsValues.Count | Should -BeGreaterThan 1 `
                 -Because 'updatedEpochSeconds must advance across Draining samples (Task 3) -- a frozen publish would read the exact same timestamp every sample'
         } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if ($listener -and -not $listener.HasExited) { Stop-SrtListener -Process $listener }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+            Stop-SrtListener -Process $listener
         }
     }
 
@@ -556,12 +403,9 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
         $statsPath     = Join-Path $testWorkDirectory 'stats.json'
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 20 -VideoSize '320x240' -FrameRate 25 | Out-Null
 
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
-        # Long TotalDurationSeconds -- this writer is stopped EXPLICITLY (below), not
-        # by its own duration expiring, so the recording-file-stops-growing moment is
-        # deterministic and test-controlled.
+        $listenPort = Get-FreeRelayPort
         $writer   = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath `
-            -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 180
+            -InitialBytes (10 * 18800)
         $listener = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
@@ -576,22 +420,19 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
 
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 800
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
-
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-            (Wait-ForFileLength -Path $receivedPath -MinimumLength 18800 -TimeoutMilliseconds 20000) | Should -BeTrue
-
-            # Let a genuine backlog accumulate while the writer is still active.
-            Start-Sleep -Seconds 8
+            Wait-ForPusher -Pusher $pusherHandle -What 'a stream that is behind live' -Condition {
+                $stats = Read-PusherStats -StatsFilePath $statsPath
+                $stats -and $stats.secondsBehindLive -gt 2 -and (Get-FileLength $receivedPath) -gt 0
+            }
 
             $statsBeforeStop = Read-PusherStats -StatsFilePath $statsPath
             $statsBeforeStop | Should -Not -BeNullOrEmpty
             $statsBeforeStop.secondsBehindLive | Should -BeGreaterThan 0 -Because 'the multiplier-below-1.0 backlog must be real before the growth writer stops, or this scenario proves nothing'
 
-            # THE RECORDING STOPS GROWING -- writer killed, file stays on disk exactly
+            # THE RECORDING STOPS GROWING -- writer finished, file stays on disk exactly
             # as-is, pusher process keeps running/streaming throughout.
-            Stop-ValidMpegtsGrowthWriter -Writer $writer
+            Complete-ValidMpegtsGrowthWriter -Writer $writer
 
             # Sample state/stats.json for well over one full GROWTH_RATE_SMOOTHING_SECONDS
             # window (default 30.0s) so the EWMA has genuinely decayed before judging.
@@ -601,8 +442,8 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
                 $currentStats = Read-PusherStats -StatsFilePath $statsPath
                 if ($null -ne $currentStats) {
                     $samples.Add([PSCustomObject]@{
-                        CapturedAtUtc     = [DateTime]::UtcNow
-                        SecondsBehindLive = [double] $currentStats.secondsBehindLive
+                        UpdatedEpochSeconds = [double] $currentStats.updatedEpochSeconds
+                        SecondsBehindLive   = [double] $currentStats.secondsBehindLive
                     })
                 }
                 Start-Sleep -Milliseconds 1000
@@ -619,23 +460,16 @@ Describe 'Front C: end-of-service drain reconnects through a relay drop and fini
             for ($sampleIndex = 1; $sampleIndex -lt $samples.Count; $sampleIndex++) {
                 $previousSample = $samples[$sampleIndex - 1]
                 $currentSample  = $samples[$sampleIndex]
-                $elapsedWallClockSeconds = ($currentSample.CapturedAtUtc - $previousSample.CapturedAtUtc).TotalSeconds
+                # On the pusher's own clock: a sample can be as old as its last publish.
+                $elapsedWallClockSeconds = $currentSample.UpdatedEpochSeconds - $previousSample.UpdatedEpochSeconds
                 $secondsBehindLiveDelta  = $currentSample.SecondsBehindLive - $previousSample.SecondsBehindLive
                 $secondsBehindLiveDelta | Should -BeLessOrEqual ($elapsedWallClockSeconds + $pollJitterToleranceSeconds) `
                     -Because "secondsBehindLive must never inflate faster than wall clock once the recording stops growing (CHUR-01) -- sample $sampleIndex grew by ${secondsBehindLiveDelta}s over ${elapsedWallClockSeconds}s of wall clock"
             }
         } finally {
-            Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'stopped'
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Wait-ForProcessExit -Process $pusherHandle.Process -TimeoutMilliseconds 15000 | Out-Null
-            }
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-ProcessTree -ProcessId $pusherHandle.Process.Id
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if ($listener -and -not $listener.HasExited) { Stop-SrtListener -Process $listener }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+            Stop-SrtListener -Process $listener
         }
     }
 }

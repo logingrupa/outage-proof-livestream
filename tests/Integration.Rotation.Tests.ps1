@@ -1,34 +1,29 @@
 # Integration.Rotation.Tests.ps1
 # End-to-end proof for ROT-01 (file-rotation drain-and-switch byte order) and ROT-02
 # (two-signal end-of-service, pause-not-stop, clean-finish-exit-0) against the REAL
-# wired pusher.ps1 (03-05, closing 03-VALIDATION.md's Wave 0 integration gap). Mirrors
-# tests/Integration.KillAndResume.Tests.ps1's structure exactly: a test-tuned copy of
-# pusher.ps1 (top-of-script variables overridden, production pusher.ps1 never modified)
-# driven against a local ffmpeg SRT mode=listener receiver and synthetic OBS-like
-# writers, so byte continuity/behavior is provable without a real OBS install or relay.
+# wired pusher.ps1: a test-tuned copy (production pusher.ps1 is never modified) driven
+# against a local ffmpeg receiver and a synthetic OBS-like writer. The tests that check the
+# last byte of a session run over TCP, the others over SRT (see RelayReceiverHelpers.psm1).
 #
-# Hard-kill note (same rationale as Integration.KillAndResume.Tests.ps1's file header):
-# the kill-at-rotation-instant scenario uses `taskkill /F /PID` on ONLY the pusher
-# process (never /T, which would also kill its ffmpeg child). Killing only the parent
-# closes ffmpeg's stdin pipe (EOF), letting the orphaned ffmpeg drain whatever it
+# No test here sleeps for a guessed time. The recording goes on until the pusher has done
+# what the test needs, and the test then ends or pauses it, so a slow start under CPU load
+# changes the duration and not the outcome.
+#
+# Hard-kill note: the kill-at-rotation-instant scenario kills ONLY the pusher process.
+# That closes ffmpeg's stdin pipe (EOF), letting the orphaned ffmpeg drain whatever it
 # already accepted and exit on its own -- exactly the D-04 commit boundary being tested.
 #
-# Writer-stop note: every scenario lets its OBS-simulating writer(s) finish NATURALLY
-# (via a bounded -TotalDurationSeconds) rather than force-killing them mid-write. A
-# forced Kill() mid-write could leave a non-188-aligned trailing partial chunk that NO
-# pusher session -- original or resumed -- could ever fully drain (Read-StableChunk's
-# 2-poll stable-length gate never consumes a sub-188-byte remainder), which would hang
-# the rotation switch-complete / end-of-service drain-complete detection forever. Every
-# writer here uses an 18800-byte (=100*188) chunk size, so a natural loop-exit always
-# leaves the file at an exact, 188-aligned length.
+# Writer-stop note: a recording is ended with Complete-ValidMpegtsGrowthWriter, never by
+# killing its writer, so it always ends at a whole 188-byte packet.
 
 BeforeAll {
     $script:RepoRootPath           = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-    $script:PusherSourcePath       = Join-Path $script:RepoRootPath 'pusher.ps1'
     $script:LoggingModulePath      = Join-Path $script:RepoRootPath 'lib/Logging.psm1'
     $script:OffsetStoreModulePath  = Join-Path $script:RepoRootPath 'lib/OffsetStore.psm1'
+    $script:StatsStoreModulePath   = Join-Path $script:RepoRootPath 'lib/StatsStore.psm1'
     $script:TestHelpersModulePath  = Join-Path $PSScriptRoot 'TestHelpers.psm1'
     $script:TransportStreamPacketSizeBytes = 188
+    $script:WriterChunkSizeBytes           = 18800
 
     # Mirrors of pusher.ps1's top-of-script Claude's-discretion constants (D-19,
     # 02-06-SUMMARY.md "key-decisions"), duplicated here (not imported) since they are
@@ -44,125 +39,110 @@ BeforeAll {
     $script:PusherResumeMarginCeilingBytes               = 2097152   # 2 MB ceiling (D-12)
     $script:PusherColdStartResumeMarginBytes             = 65424     # cold-start fallback, no rate observed yet (D-12)
 
-    # New-TestTunedPusherCopy, Start-ValidMpegtsGrowthWriter, Stop-ValidMpegtsGrowthWriter,
-    # and Start-SecondValidMpegtsRecording all live in tests/TestHelpers.psm1 (Phase 3,
-    # 03-04) -- shared/exported there specifically so this file could reuse them without
-    # duplicating that logic (DRY). Imported below via $script:TestHelpersModulePath
-    # (Import-Module ... -Force in each BeforeEach).
+    # One sample for all tests. The writer replays it from the start when it runs out, and
+    # ffmpeg rewrites the bytes after that seam, so a byte comparison needs a sample longer
+    # than any recording here: 600 s of video are about 110 s of writing.
+    Import-Module $script:TestHelpersModulePath -Force
+    $script:SamplePath = New-SampleMpegtsFile -OutputPath (Join-Path $TestDrive 'sample.ts') -DurationSeconds 600
 
-    function Start-TestPusherProcess {
+    function New-RotationCase {
         <#
         .SYNOPSIS
-        Launches a pusher.ps1 (or test-tuned copy) as a detached pwsh process with
-        stdout/stderr redirected to temp files for post-mortem debugging. Identical to
-        Integration.KillAndResume.Tests.ps1's helper of the same name (not shared into
-        TestHelpers.psm1, matching that file's existing convention of keeping harness-
-        wiring helpers local to each integration test file).
+        The paths of one scenario, in a directory of its own.
         #>
-        param([Parameter(Mandatory)] [string] $PusherScriptPath)
-
-        $stdoutPath = [System.IO.Path]::GetTempFileName()
-        $stderrPath = [System.IO.Path]::GetTempFileName()
-        $processHandle = Start-Process -FilePath 'pwsh' `
-            -ArgumentList @('-NoProfile', '-File', $PusherScriptPath) `
-            -WorkingDirectory $script:RepoRootPath -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-
-        return [PSCustomObject]@{ Process = $processHandle; StdOutPath = $stdoutPath; StdErrPath = $stderrPath }
-    }
-
-    function Wait-ForFileToExist {
-        param(
-            [Parameter(Mandatory)] [string] $Path,
-            [int] $TimeoutMilliseconds = 15000,
-            [int] $PollMilliseconds = 100
-        )
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds -and -not (Test-Path -LiteralPath $Path)) {
-            Start-Sleep -Milliseconds $PollMilliseconds
+        $caseDirectory = Join-Path $TestDrive ("case-{0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
+        $recordingDirectory = Join-Path $caseDirectory 'recordings'
+        New-Item -ItemType Directory -Path $recordingDirectory -Force | Out-Null
+        return [pscustomobject]@{
+            Recording001Path = Join-Path $recordingDirectory 'recording-001.ts'
+            Recording002Path = Join-Path $recordingDirectory 'recording-002.ts'
+            Received001Path  = Join-Path $caseDirectory 'received-001.ts'
+            Received002Path  = Join-Path $caseDirectory 'received-002.ts'
+            StatePath        = Join-Path $caseDirectory 'offset.json'
+            StatsPath        = Join-Path $caseDirectory 'stats.json'
+            ObsClosedPath    = Join-Path $caseDirectory 'obs-closed'
+            RelayPort        = Get-FreeRelayPort
         }
-        return (Test-Path -LiteralPath $Path)
     }
 
-    function Wait-ForFileGrowth {
+    function Assert-PlayableStream {
+        param([Parameter(Mandatory)] [string] $Path)
+
+        $probe = & ffprobe -v error -show_entries stream=codec_type -of csv=p=0 $Path 2>&1
+        $LASTEXITCODE | Should -Be 0
+        $probe | Should -Not -BeNullOrEmpty
+    }
+
+    function Add-PartialPacket {
         <#
         .SYNOPSIS
-        Polls Path until its length reaches at least MinimumLength -- used to detect
-        that an SRT listener has actually started receiving output, without a blind
-        fixed sleep.
+        Appends fewer bytes than one TS packet, like a recorder that died in mid-flush.
         #>
-        param(
-            [Parameter(Mandatory)] [string] $Path,
-            [int] $TimeoutMilliseconds = 45000,
-            [int] $PollMilliseconds = 500,
-            [long] $MinimumLength = 1
-        )
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
-            if (Test-Path -LiteralPath $Path) {
-                $length = (Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue).Length
-                if ($length -ge $MinimumLength) {
-                    return $true
-                }
+        param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [int] $Count)
+
+        $file = [System.IO.File]::Open($Path, 'Append', 'Write', 'ReadWrite')
+        try { $file.Write([byte[]] (@(0x47) * $Count), 0, $Count) } finally { $file.Dispose() }
+    }
+
+    function Assert-RotationDrainsThenSwitches {
+        <#
+        .SYNOPSIS
+        Plays one rotation and asserts the drain-old-before-new contract. PartialPacketBytes
+        is what the old file ends with after its last whole packet.
+        #>
+        param([Parameter(Mandatory)] [int] $PartialPacketBytes)
+
+        $case = New-RotationCase
+        $writer1 = $null; $writer2 = $null; $listener1 = $null; $listener2 = $null; $pusher = $null
+        $pusherScriptPath = New-TestTunedPusherCopy -RecordingFilePath $case.Recording001Path -RecordingFilenameGlob 'recording-*.ts' `
+            -RelayPort $case.RelayPort -RelayProtocol 'tcp' -StateFilePath $case.StatePath -ObsLivenessOverrideLiteral '{ $true }'
+        try {
+            $listener1 = Start-TcpListener -Port $case.RelayPort -OutputPath $case.Received001Path
+            $writer1   = Start-ValidMpegtsGrowthWriter -SamplePath $script:SamplePath -TargetFilePath $case.Recording001Path
+            $pusher    = Start-TestPusherProcess -PusherScriptPath $pusherScriptPath
+            Wait-ForPusher -Pusher $pusher -What 'the old recording reaches the receiver' -Condition {
+                (Get-FileLength $case.Received001Path) -ge $script:WriterChunkSizeBytes
             }
-            Start-Sleep -Milliseconds $PollMilliseconds
-        }
-        return $false
-    }
 
-    function Wait-ForLogPatternInFiles {
-        <#
-        .SYNOPSIS
-        Polls the given redirected-stdout/stderr files (from Start-TestPusherProcess)
-        until one of them contains Pattern, or times out. Used to detect a specific
-        Write-Log line (e.g. the rotation-detected / rotation-switch-complete lines)
-        without a blind sleep.
-        #>
-        param(
-            [Parameter(Mandatory)] [string[]] $Paths,
-            [Parameter(Mandatory)] [string] $Pattern,
-            [int] $TimeoutMilliseconds = 30000,
-            [int] $PollMilliseconds = 500
-        )
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
-            foreach ($path in $Paths) {
-                if (Test-Path -LiteralPath $path) {
-                    $content = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
-                    if ($content -and ($content -match $Pattern)) {
-                        return $true
-                    }
-                }
-            }
-            Start-Sleep -Milliseconds $PollMilliseconds
-        }
-        return $false
-    }
+            # OBS closes the old recording and opens the next one (D-02 positive signal,
+            # never a growth-timeout).
+            Complete-ValidMpegtsGrowthWriter -Writer $writer1
+            $wholePacketLength = Get-FileLength $case.Recording001Path
+            ($wholePacketLength % $script:TransportStreamPacketSizeBytes) | Should -Be 0
+            if ($PartialPacketBytes) { Add-PartialPacket -Path $case.Recording001Path -Count $PartialPacketBytes }
+            $writer2 = Start-ValidMpegtsGrowthWriter -SamplePath $script:SamplePath -TargetFilePath $case.Recording002Path
 
-    function Start-SrtListenerWithRetry {
-        <#
-        .SYNOPSIS
-        Starts an SRT listener on Port, retrying if the bind fails because the OS has
-        not yet released a just-exited prior listener's UDP socket on the same port. A
-        failed bind manifests as ffmpeg exiting almost immediately. Identical to
-        Integration.KillAndResume.Tests.ps1's helper of the same name.
-        #>
-        param(
-            [Parameter(Mandatory)] [int] $Port,
-            [Parameter(Mandatory)] [string] $OutputPath,
-            [int] $MaxAttempts = 6,
-            [int] $RetryDelayMilliseconds = 500,
-            [int] $StartupSettleMilliseconds = 400
-        )
-        for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
-            $listenerProcess = Start-SrtListener -Port $Port -OutputPath $OutputPath
-            Start-Sleep -Milliseconds $StartupSettleMilliseconds
-            if (-not $listenerProcess.HasExited) {
-                return $listenerProcess
+            Wait-ForPusherLog -Pusher $pusher -Pattern 'Rotation detected'
+            Wait-ForPusherLog -Pusher $pusher -Pattern 'Rotation switch complete'
+
+            # The switch closed the old file's session, so its receiver ends by itself.
+            # The new session goes to the same port: the pusher's relay address is fixed for
+            # its whole life.
+            Wait-ReceiverEnd -Process $listener1
+            $listener2 = Start-TcpListener -Port $case.RelayPort -OutputPath $case.Received002Path
+            Wait-ForPusher -Pusher $pusher -What 'the new recording reaches the receiver' -Condition {
+                (Get-FileLength $case.Received002Path) -ge (4 * $script:WriterChunkSizeBytes)
             }
-            Start-Sleep -Milliseconds $RetryDelayMilliseconds
+            (Restore-PusherOffset -StateFilePath $case.StatePath).file | Should -Be $case.Recording002Path
+
+            Stop-TestPusherProcess -Pusher $pusher
+            Wait-ReceiverEnd -Process $listener2
+
+            # Drain-old-before-new, byte order preserved (D-04/D-13): every whole packet of
+            # the old file was sent before the switch, byte-exact and in order. The partial
+            # packet at its end was never deliverable, so not sending it is no skip (D-05).
+            # The receiver's own ffmpeg leaves out the last stream tables, see
+            # Test-DeliveredPrefixIntact.
+            Test-DeliveredPrefixIntact -SourcePath $case.Recording001Path -ReceivedPath $case.Received001Path -ExpectedDeliveredLength $wholePacketLength | Should -BeTrue
+
+            # No interleaving (D-06): the new file only ever reached the second receiver,
+            # whose session started after the first one had ended.
+            Assert-PlayableStream -Path $case.Received002Path
+        } finally {
+            Remove-TestPusher -Pusher $pusher -PusherScriptPath $pusherScriptPath
+            foreach ($writer in @($writer1, $writer2)) { if ($writer) { Stop-ValidMpegtsGrowthWriter -Writer $writer } }
+            foreach ($listener in @($listener1, $listener2)) { if ($listener) { Stop-SrtListener -Process $listener } }
         }
-        throw "Start-SrtListenerWithRetry: failed to bind port $Port after $MaxAttempts attempts"
     }
 }
 
@@ -170,555 +150,187 @@ Describe 'Pusher rotation + end-of-service: real drain/switch and end-detection 
 
     BeforeEach {
         Push-Location $TestDrive
-        Remove-Module TestHelpers -ErrorAction SilentlyContinue
-        Remove-Module OffsetStore -ErrorAction SilentlyContinue
-        Remove-Module Logging -ErrorAction SilentlyContinue
+        Remove-Module TestHelpers, OffsetStore, StatsStore, Logging -ErrorAction SilentlyContinue
         Import-Module $script:LoggingModulePath -Force
         Import-Module $script:OffsetStoreModulePath -Force
+        Import-Module $script:StatsStoreModulePath -Force
         Import-Module $script:TestHelpersModulePath -Force
     }
 
     AfterEach {
-        Remove-Module TestHelpers -ErrorAction SilentlyContinue
-        Remove-Module OffsetStore -ErrorAction SilentlyContinue
-        Remove-Module Logging -ErrorAction SilentlyContinue
+        Remove-Module TestHelpers, OffsetStore, StatsStore, Logging -ErrorAction SilentlyContinue
         Pop-Location
     }
 
     It 'drains old file before new: byte order preserved across a real rotation, no interleave (ROT-01)' {
-        # Per-scenario unique work directory (not just $TestDrive directly): this
-        # Describe's four Its all end their pusher process with a forceful external
-        # Stop-Process, which orphans pusher.ps1's ffmpeg child (it never runs its own
-        # `finally`/Stop-FfmpegProcess) -- the orphan self-terminates once its inherited
-        # stdin handle closes (same EOF mechanism as the documented taskkill /F case),
-        # but can take a little longer under load. A unique per-It folder guarantees a
-        # slow-to-die orphan from one scenario can never bleed into the identically-named
-        # 'recording-001.ts'/'received.ts' paths of the NEXT scenario sharing $TestDrive.
-        $testWorkDirectory   = Join-Path $TestDrive ("case-{0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-        New-Item -ItemType Directory -Path $testWorkDirectory -Force | Out-Null
-        $samplePath          = Join-Path $testWorkDirectory 'sample.ts'
-        $recordingFolderPath = Join-Path $testWorkDirectory 'recordings'
-        New-Item -ItemType Directory -Path $recordingFolderPath -Force | Out-Null
-        $recording001Path    = Join-Path $recordingFolderPath 'recording-001.ts'
-        $recording002Path    = Join-Path $recordingFolderPath 'recording-002.ts'
-        $receivedFile001Path = Join-Path $testWorkDirectory 'received-001.ts'
-        $receivedFile002Path = Join-Path $testWorkDirectory 'received-002.ts'
-        $statePath           = Join-Path $testWorkDirectory 'offset.json'
-        New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
-
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
-        $writer1    = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recording001Path -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 6
-        $listener1  = Start-SrtListenerWithRetry -Port $listenPort -OutputPath $receivedFile001Path
-
-        $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recording001Path -RecordingFilenameGlob 'recording-*.ts' `
-            -RelayPort $listenPort -StateFilePath $statePath -ObsLivenessOverrideLiteral '{ $true }'
-        $writer2 = $null
-        $listener2 = $null
-        $pusherHandle = $null
-        try {
-            Start-Sleep -Milliseconds 800   # let the writer produce initial bytes before the pusher opens the file
-            $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
-
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # Let writer1 finish naturally -- OBS closes the old recording -- so file
-            # 001's final length is always a clean, 188-aligned stopping point (see file
-            # header rationale).
-            $writer1.Process.WaitForExit(15000) | Out-Null
-            $file001FinalLength = (Get-Item -LiteralPath $recording001Path).Length
-            $file001FinalLength | Should -BeGreaterThan 0
-
-            # OBS opens the new recording (D-02 positive signal, never a growth-timeout).
-            $writer2 = Start-SecondValidMpegtsRecording -SamplePath $samplePath -TargetFilePath $recording002Path `
-                -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 20
-
-            $rotationDetected = Wait-ForLogPatternInFiles -Paths @($pusherHandle.StdOutPath, $pusherHandle.StdErrPath) `
-                -Pattern 'Rotation detected' -TimeoutMilliseconds 15000
-            $rotationDetected | Should -BeTrue
-
-            $rotationSwitchComplete = Wait-ForLogPatternInFiles -Paths @($pusherHandle.StdOutPath, $pusherHandle.StdErrPath) `
-                -Pattern 'Rotation switch complete' -TimeoutMilliseconds 25000
-            $rotationSwitchComplete | Should -BeTrue
-
-            # listener1's single ffmpeg input session ends when the OLD (file-001) ffmpeg
-            # is gracefully stopped as part of the switch (Stop-FfmpegProcess + SRT linger
-            # flush) -- it finishes writing $receivedFile001Path and exits on its own.
-            $listener1.WaitForExit(8000) | Out-Null
-            if (-not $listener1.HasExited) { Stop-SrtListener -Process $listener1 }
-
-            # Fresh listener, SAME port -- the running pusher's ffmpeg args (including
-            # RelayPort) are fixed for its whole lifetime, so the NEW ffmpeg session
-            # started for file 002 reconnects to the identical port (mirrors the
-            # hard-kill/outage Describes' same-port-fresh-listener pattern).
-            $listener2 = Start-SrtListenerWithRetry -Port $listenPort -OutputPath $receivedFile002Path
-            $reconnectedToNewFile = Wait-ForFileGrowth -Path $receivedFile002Path -TimeoutMilliseconds 20000
-            $reconnectedToNewFile | Should -BeTrue
-
-            $committedState = Restore-PusherOffset -StateFilePath $statePath
-            $committedState.file | Should -Be $recording002Path
-
-            Start-Sleep -Milliseconds 2000   # let a little more file-002 content accumulate before stopping
-
-            Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-            $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            Stop-ValidMpegtsGrowthWriter -Writer $writer2
-
-            $listener2.WaitForExit(8000) | Out-Null
-            if (-not $listener2.HasExited) { Stop-SrtListener -Process $listener2 }
-
-            # Drain-old-before-new, byte-order-preserved (D-04/D-13): the ENTIRE file 001
-            # (its full final length, fixed the moment writer1 stopped) was accepted and
-            # sent to listener1 BEFORE the switch happened -- proven by byte-exact
-            # comparison over everything that arrived, plus a bounded-shortfall check.
-            #
-            # This deliberately does NOT demand byte-exact equality over file 001's full
-            # final length. That assertion was unsatisfiable at ~31% of cut points and was
-            # misdiagnosed as flakiness for a whole phase: listener1's ffmpeg re-frames the
-            # TS container and does not re-emit the trailing 1-2 container-framing packets
-            # when the file's cut point does not align with its output framing. Pushing the
-            # identical file through a pure local ffmpeg -c copy remux -- no pusher, no SRT,
-            # no network -- reproduces the exact same shortfall (357200 -> 356824) with an
-            # identical 783-packet elementary stream, so those bytes are container framing,
-            # not content, and no correct pusher could ever make the old assertion pass.
-            # Test-DeliveredPrefixIntact still fails loudly on any real under-delivery.
-            Test-DeliveredPrefixIntact -SourcePath $recording001Path -ReceivedPath $receivedFile001Path -ExpectedDeliveredLength $file001FinalLength | Should -BeTrue
-
-            # No interleaving (D-06): file 002's bytes only ever reach listener2, a
-            # SEPARATE ffmpeg session/listener that could only start receiving after
-            # listener1's file-001 session had already ended -- ordering is structural
-            # (two sequential SRT connections), not just logged.
-            $receivedFile002Length = (Get-Item -LiteralPath $receivedFile002Path -ErrorAction SilentlyContinue).Length
-            $receivedFile002Length | Should -BeGreaterThan 0
-            $receivedFile002Probe = & ffprobe -v error -show_entries stream=codec_type -of csv=p=0 $receivedFile002Path 2>&1
-            $LASTEXITCODE | Should -Be 0
-            $receivedFile002Probe | Should -Not -BeNullOrEmpty
-        } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
-            Stop-ValidMpegtsGrowthWriter -Writer $writer1
-            if ($writer2) { Stop-ValidMpegtsGrowthWriter -Writer $writer2 }
-            if (-not $listener1.HasExited) { Stop-SrtListener -Process $listener1 }
-            if ($listener2 -and -not $listener2.HasExited) { Stop-SrtListener -Process $listener2 }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
-        }
+        Assert-RotationDrainsThenSwitches -PartialPacketBytes 0
     }
 
     It 'switches rotation even when the old file''s final length is NOT 188-aligned -- no infinite hang (CR-01 regression)' {
-        # CR-01 regression: Read-StableChunk only ever advances Position in whole
-        # 188-byte increments, so a trailing sub-packet remainder on the OLD file
-        # (e.g. OBS crash/partial flush mid-TS-packet) must never hang the Rotating
-        # switch-complete detection forever. Every other It in this file sidesteps
-        # this exact hazard by using an exactly-188-aligned writer chunk size (see
-        # file header) -- this test deliberately breaks that alignment by appending a
-        # non-188-aligned tail directly onto recording-001.ts after its normal writer
-        # finishes, then asserts the switch still completes within a bounded timeout
-        # (proving no infinite hang) and that all WHOLE-packet content was still
-        # delivered byte-exact and in order.
-        $testWorkDirectory   = Join-Path $TestDrive ("case-{0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-        New-Item -ItemType Directory -Path $testWorkDirectory -Force | Out-Null
-        $samplePath          = Join-Path $testWorkDirectory 'sample.ts'
-        $recordingFolderPath = Join-Path $testWorkDirectory 'recordings'
-        New-Item -ItemType Directory -Path $recordingFolderPath -Force | Out-Null
-        $recording001Path    = Join-Path $recordingFolderPath 'recording-001.ts'
-        $recording002Path    = Join-Path $recordingFolderPath 'recording-002.ts'
-        $receivedFile001Path = Join-Path $testWorkDirectory 'received-001.ts'
-        $receivedFile002Path = Join-Path $testWorkDirectory 'received-002.ts'
-        $statePath           = Join-Path $testWorkDirectory 'offset.json'
-        New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
-
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
-        $writer1    = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recording001Path -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 6
-        $listener1  = Start-SrtListenerWithRetry -Port $listenPort -OutputPath $receivedFile001Path
-
-        $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recording001Path -RecordingFilenameGlob 'recording-*.ts' `
-            -RelayPort $listenPort -StateFilePath $statePath -ObsLivenessOverrideLiteral '{ $true }'
-        $writer2 = $null
-        $listener2 = $null
-        $pusherHandle = $null
-        try {
-            Start-Sleep -Milliseconds 800   # let the writer produce initial bytes before the pusher opens the file
-            $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
-
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # Let writer1 finish naturally first, exactly like the other Its -- this
-            # gives a clean, always-188-aligned baseline length before we deliberately
-            # corrupt it below with a non-aligned appended remainder.
-            $writer1.Process.WaitForExit(15000) | Out-Null
-            $alignedFinalLength = (Get-Item -LiteralPath $recording001Path).Length
-            $alignedFinalLength | Should -BeGreaterThan 0
-            ($alignedFinalLength % $script:TransportStreamPacketSizeBytes) | Should -Be 0 -Because 'the natural writer always stops on a 188-aligned boundary (file header rationale)'
-
-            # Append a non-188-aligned trailing remainder directly onto the OLD file --
-            # simulating a crash/partial-flush mid-TS-packet, the exact hazard CR-01
-            # fixes. This remainder can never become a whole deliverable packet once
-            # the file has stopped growing (it is not a "skippable" packet, D-04/D-05).
-            $trailingRemainderBytes = 100
-            $appendStream = [System.IO.FileStream]::new($recording001Path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-            try {
-                $remainderBuffer = New-Object byte[] $trailingRemainderBytes
-                for ($index = 0; $index -lt $remainderBuffer.Length; $index++) { $remainderBuffer[$index] = 0x47 }
-                $appendStream.Write($remainderBuffer, 0, $remainderBuffer.Length)
-                $appendStream.Flush($true)
-            } finally {
-                $appendStream.Dispose()
-            }
-            $file001FinalLength = (Get-Item -LiteralPath $recording001Path).Length
-            $file001FinalLength | Should -Be ($alignedFinalLength + $trailingRemainderBytes)
-            ($file001FinalLength % $script:TransportStreamPacketSizeBytes) | Should -Not -Be 0 -Because 'this is the exact non-188-aligned final length CR-01 must tolerate without hanging'
-
-            # OBS opens the new recording (D-02 positive signal, never a growth-timeout).
-            $writer2 = Start-SecondValidMpegtsRecording -SamplePath $samplePath -TargetFilePath $recording002Path `
-                -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 20
-
-            $rotationDetected = Wait-ForLogPatternInFiles -Paths @($pusherHandle.StdOutPath, $pusherHandle.StdErrPath) `
-                -Pattern 'Rotation detected' -TimeoutMilliseconds 15000
-            $rotationDetected | Should -BeTrue
-
-            # The regression assertion: a BOUNDED timeout proves this is not an
-            # infinite hang -- before the CR-01 fix, Position could never reach this
-            # non-188-aligned Length, so 'Rotation switch complete' would never be
-            # logged and this assertion would fail on timeout instead of freezing the
-            # whole test run.
-            $rotationSwitchComplete = Wait-ForLogPatternInFiles -Paths @($pusherHandle.StdOutPath, $pusherHandle.StdErrPath) `
-                -Pattern 'Rotation switch complete' -TimeoutMilliseconds 25000
-            $rotationSwitchComplete | Should -BeTrue -Because 'CR-01: a non-188-aligned old-file final length must never hang the Rotating switch-complete detection'
-
-            $listener1.WaitForExit(8000) | Out-Null
-            if (-not $listener1.HasExited) { Stop-SrtListener -Process $listener1 }
-
-            $listener2 = Start-SrtListenerWithRetry -Port $listenPort -OutputPath $receivedFile002Path
-            $reconnectedToNewFile = Wait-ForFileGrowth -Path $receivedFile002Path -TimeoutMilliseconds 20000
-            $reconnectedToNewFile | Should -BeTrue
-
-            $committedState = Restore-PusherOffset -StateFilePath $statePath
-            $committedState.file | Should -Be $recording002Path
-
-            Start-Sleep -Milliseconds 2000   # let a little more file-002 content accumulate before stopping
-
-            Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-            $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            Stop-ValidMpegtsGrowthWriter -Writer $writer2
-
-            $listener2.WaitForExit(8000) | Out-Null
-            if (-not $listener2.HasExited) { Stop-SrtListener -Process $listener2 }
-
-            # Byte-order continuity of the whole-packet content (D-04/D-13): every
-            # WHOLE 188-byte packet of the old file -- up to $alignedFinalLength, BEFORE
-            # the deliberately-appended non-188 remainder -- must have been delivered
-            # byte-exact and in order. The trailing remainder itself was never a
-            # deliverable whole packet to begin with, so correctly never being sent is
-            # not a skip (D-05).
-            #
-            # Shortfall-tolerant for the same measured reason as the ROT-01 scenario above:
-            # the receiving ffmpeg does not re-emit the trailing 1-2 TS container-framing
-            # packets. See Test-DeliveredPrefixIntact's notes.
-            Test-DeliveredPrefixIntact -SourcePath $recording001Path -ReceivedPath $receivedFile001Path -ExpectedDeliveredLength $alignedFinalLength | Should -BeTrue
-
-            $receivedFile002Length = (Get-Item -LiteralPath $receivedFile002Path -ErrorAction SilentlyContinue).Length
-            $receivedFile002Length | Should -BeGreaterThan 0
-            $receivedFile002Probe = & ffprobe -v error -show_entries stream=codec_type -of csv=p=0 $receivedFile002Path 2>&1
-            $LASTEXITCODE | Should -Be 0
-            $receivedFile002Probe | Should -Not -BeNullOrEmpty
-        } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
-            Stop-ValidMpegtsGrowthWriter -Writer $writer1
-            if ($writer2) { Stop-ValidMpegtsGrowthWriter -Writer $writer2 }
-            if (-not $listener1.HasExited) { Stop-SrtListener -Process $listener1 }
-            if ($listener2 -and -not $listener2.HasExited) { Stop-SrtListener -Process $listener2 }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
-        }
+        # Read-StableChunk only ever advances in whole 188-byte packets, so a partial packet
+        # at the end of the OLD file (OBS crashed in mid-flush) can never be read. Before the
+        # CR-01 fix the switch waited for it forever.
+        Assert-RotationDrainsThenSwitches -PartialPacketBytes 100
     }
 
     It 'kill at rotation instant resumes correctly with no skipped old-file bytes (D-13)' {
-        # Per-scenario unique work directory -- see the rationale comment in the
-        # 'drains old file before new' scenario above (a slow-to-die orphaned ffmpeg
-        # from a prior scenario must never bleed into this scenario's identically-named
-        # recording/received paths under the shared $TestDrive).
-        $testWorkDirectory       = Join-Path $TestDrive ("case-{0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-        New-Item -ItemType Directory -Path $testWorkDirectory -Force | Out-Null
-        $samplePath              = Join-Path $testWorkDirectory 'sample.ts'
-        $recordingFolderPath     = Join-Path $testWorkDirectory 'recordings'
-        New-Item -ItemType Directory -Path $recordingFolderPath -Force | Out-Null
-        $recording001Path        = Join-Path $recordingFolderPath 'recording-001.ts'
-        $recording002Path        = Join-Path $recordingFolderPath 'recording-002.ts'
-        $receivedBeforeKillPath  = Join-Path $testWorkDirectory 'received-before-kill.ts'
-        $receivedAfterResumePath = Join-Path $testWorkDirectory 'received-after-resume.ts'
-        $statePath               = Join-Path $testWorkDirectory 'offset.json'
-        New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
-
-        $listenPortBeforeKill = Get-Random -Minimum 20000 -Maximum 40000
-        $writer1              = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recording001Path -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 6
-        $listenerBeforeKill   = Start-SrtListenerWithRetry -Port $listenPortBeforeKill -OutputPath $receivedBeforeKillPath
-
-        $testPusherPath1 = New-TestTunedPusherCopy -RecordingFilePath $recording001Path -RecordingFilenameGlob 'recording-*.ts' `
-            -RelayPort $listenPortBeforeKill -StateFilePath $statePath -ObsLivenessOverrideLiteral '{ $true }'
-        $testPusherPath2 = $null
-        $writer2 = $null
-        $pusherHandle1 = $null
-        $pusherHandle2 = $null
-        $listenerAfterResume = $null
+        $case = New-RotationCase
+        $writer1 = $null; $writer2 = $null; $listenerBeforeKill = $null; $listenerAfterResume = $null; $pusher1 = $null; $pusher2 = $null
+        $pusherScriptPath = New-TestTunedPusherCopy -RecordingFilePath $case.Recording001Path -RecordingFilenameGlob 'recording-*.ts' `
+            -RelayPort $case.RelayPort -StateFilePath $case.StatePath -ObsLivenessOverrideLiteral '{ $true }'
         try {
-            Start-Sleep -Milliseconds 800
-            $pusherHandle1 = Start-TestPusherProcess -PusherScriptPath $testPusherPath1
-
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # Let writer1 finish naturally (never force-killed, see file header) before
-            # triggering the rotation.
-            $writer1.Process.WaitForExit(15000) | Out-Null
-
-            # OBS opens the new recording (D-02 positive signal) -- start it immediately
-            # so whatever small residual backlog the pusher still has in file 001 (it
-            # polls every $pollIntervalMilliseconds) gives a real, if brief, mid-drain
-            # window for the kill below.
-            $writer2 = Start-SecondValidMpegtsRecording -SamplePath $samplePath -TargetFilePath $recording002Path `
-                -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 20
-
-            $rotationDetected = Wait-ForLogPatternInFiles -Paths @($pusherHandle1.StdOutPath, $pusherHandle1.StdErrPath) `
-                -Pattern 'Rotation detected' -TimeoutMilliseconds 15000
-            $rotationDetected | Should -BeTrue
-
-            # Kill ONLY the pusher process (never /T -- file header rationale) as close to
-            # the rotation switch instant as the harness can time it (D-13's mandatory
-            # hard-kill test): right after detecting the rotation, before waiting for the
-            # switch to confirm complete.
-            & taskkill /F /PID $pusherHandle1.Process.Id 2>&1 | Out-Null
-
-            Start-Sleep -Milliseconds 1500   # let the orphaned ffmpeg drain + the listener flush to disk
-            if (-not $listenerBeforeKill.HasExited) { Stop-SrtListener -Process $listenerBeforeKill }
-
-            $stateAfterKill = Restore-PusherOffset -StateFilePath $statePath
-            $stateAfterKill.file | Should -BeIn @($recording001Path, $recording002Path)
-
-            $actualReceivedLengthBeforeKill = (Get-Item -LiteralPath $receivedBeforeKillPath -ErrorAction SilentlyContinue).Length
-            $actualReceivedLengthBeforeKill | Should -BeGreaterThan 0
-            # Whatever DID arrive before the kill must be byte-correct (no corruption or
-            # reorder), the same D-04 commit-boundary property proven by the existing
-            # hard-kill Describe in Integration.KillAndResume.Tests.ps1.
-            Test-ByteRangeEquality -SourcePath $recording001Path -ReceivedPath $receivedBeforeKillPath -StartOffset 0 -Length $actualReceivedLengthBeforeKill | Should -BeTrue
-
-            # Resume: fresh listener, SAME port -- a fresh pusher process rebuilds its own
-            # ffmpeg args at startup, so this test is free to reuse the identical port.
-            $listenerAfterResume = Start-SrtListenerWithRetry -Port $listenPortBeforeKill -OutputPath $receivedAfterResumePath
-            $testPusherPath2 = New-TestTunedPusherCopy -RecordingFilePath $recording001Path -RecordingFilenameGlob 'recording-*.ts' `
-                -RelayPort $listenPortBeforeKill -StateFilePath $statePath -ObsLivenessOverrideLiteral '{ $true }'
-
-            Start-Sleep -Milliseconds 300
-            $pusherHandle2 = Start-TestPusherProcess -PusherScriptPath $testPusherPath2
-
-            if ($stateAfterKill.file -eq $recording001Path) {
-                # Crash landed genuinely mid-drain (D-13's primary case): the restarted
-                # pusher must resume the OLD file at its persisted offset, re-detect the
-                # still-pending rotation (file 002 already exists), re-drain, and switch
-                # -- never skip straight to file 002 and never lose the undrained tail.
-                $rotationSwitchComplete = Wait-ForLogPatternInFiles -Paths @($pusherHandle2.StdOutPath, $pusherHandle2.StdErrPath) `
-                    -Pattern 'Rotation switch complete' -TimeoutMilliseconds 25000
-                $rotationSwitchComplete | Should -BeTrue
-            } else {
-                # Crash landed just after the switch had already committed file 002's
-                # identity (D-05's commit-then-persist ordering guarantees file 001 was
-                # ALREADY fully drained and committed before this could happen) -- the
-                # restarted pusher simply resumes file 002 directly, no re-drain needed.
-                $reconnectedToFile002 = Wait-ForFileGrowth -Path $receivedAfterResumePath -TimeoutMilliseconds 20000
-                $reconnectedToFile002 | Should -BeTrue
+            $listenerBeforeKill = Start-SrtListener -Port $case.RelayPort -OutputPath $case.Received001Path
+            $writer1 = Start-ValidMpegtsGrowthWriter -SamplePath $script:SamplePath -TargetFilePath $case.Recording001Path
+            $pusher1 = Start-TestPusherProcess -PusherScriptPath $pusherScriptPath
+            Wait-ForPusher -Pusher $pusher1 -What 'the old recording reaches the receiver' -Condition {
+                (Get-FileLength $case.Received001Path) -ge $script:WriterChunkSizeBytes
             }
 
-            Start-Sleep -Seconds 3   # let the resumed session stream real content before probing
+            Complete-ValidMpegtsGrowthWriter -Writer $writer1
+            $writer2 = Start-ValidMpegtsGrowthWriter -SamplePath $script:SamplePath -TargetFilePath $case.Recording002Path
 
-            Stop-Process -Id $pusherHandle2.Process.Id -Force -ErrorAction SilentlyContinue
-            $pusherHandle2.Process.WaitForExit(5000) | Out-Null
-            Stop-ValidMpegtsGrowthWriter -Writer $writer2
+            # Kill as close to the rotation instant as the harness can time it: right after
+            # the detection, before the switch is confirmed.
+            Wait-ForPusherLog -Pusher $pusher1 -Pattern 'Rotation detected'
+            Stop-TestPusherProcess -Pusher $pusher1
 
-            $listenerAfterResume.WaitForExit(8000) | Out-Null
-            if (-not $listenerAfterResume.HasExited) { Stop-SrtListener -Process $listenerAfterResume }
+            $stateAfterKill = Restore-PusherOffset -StateFilePath $case.StatePath
+            $stateAfterKill.file | Should -BeIn @($case.Recording001Path, $case.Recording002Path)
+            Wait-ReceiverEnd -Process $listenerBeforeKill
 
-            $receivedAfterResumeLength = (Get-Item -LiteralPath $receivedAfterResumePath -ErrorAction SilentlyContinue).Length
-            $receivedAfterResumeLength | Should -BeGreaterThan 0
+            # Whatever DID arrive before the kill must be byte-correct (no corruption or
+            # reorder), the same D-04 commit-boundary property proven by the hard-kill
+            # Describe in Integration.KillAndResume.Tests.ps1.
+            $receivedLengthBeforeKill = Get-FileLength $case.Received001Path
+            $receivedLengthBeforeKill | Should -BeGreaterThan 0
+            Test-ByteRangeEquality -SourcePath $case.Recording001Path -ReceivedPath $case.Received001Path -StartOffset 0 -Length $receivedLengthBeforeKill | Should -BeTrue
 
-            if ($stateAfterKill.file -eq $recording001Path) {
-                # No-permanent-gap arithmetic proof (D-13), same shape as the existing
-                # hard-kill Describe: the restarted session's dynamic resume-safety
-                # margin (D-12) must cover back to at or before everything session 1
-                # actually delivered for file 001 -- computed the SAME way pusher.ps1
-                # computes it internally (cold start, no rate observed yet on a fresh
-                # process), not hardcoded.
-                $dynamicResumeSafetyMarginBytes = Get-ResumeSafetyMarginBytes -SrtLatencySeconds $script:PusherResumeMarginLatencySeconds `
+            # Resume: a fresh pusher against a fresh receiver.
+            $listenerAfterResume = Start-SrtListener -Port $case.RelayPort -OutputPath $case.Received002Path
+            $pusher2 = Start-TestPusherProcess -PusherScriptPath $pusherScriptPath
+
+            if ($stateAfterKill.file -eq $case.Recording001Path) {
+                # The kill landed mid-drain (D-13's primary case): the restarted pusher must
+                # resume the OLD file, detect the pending rotation again, drain and switch --
+                # never skip straight to file 002 and never lose the undrained tail.
+                Wait-ForPusherLog -Pusher $pusher2 -Pattern 'Rotation switch complete'
+                (Get-TestPusherLog -Pusher $pusher2) | Should -Match ([regex]::Escape("Following recording file: $($case.Recording001Path)"))
+                Wait-ReceiverEnd -Process $listenerAfterResume
+
+                # No permanent gap (D-13): the resume position, computed the way pusher.ps1
+                # does on a cold start, is at or before the end of what session 1 delivered.
+                $resumeSafetyMarginBytes = Get-ResumeSafetyMarginBytes -SrtLatencySeconds $script:PusherResumeMarginLatencySeconds `
                     -ObservedBytesPerSecond 0 -ChunkSizeBytes $script:PusherChunkSizeBytes `
                     -FloorBytes $script:PusherResumeMarginFloorBytes -CeilingBytes $script:PusherResumeMarginCeilingBytes `
                     -ColdStartMarginBytes $script:PusherColdStartResumeMarginBytes
-                $expectedResumeSeekPosition = [Math]::Max(0, $stateAfterKill.byteOffset - $dynamicResumeSafetyMarginBytes)
+                $expectedResumeSeekPosition = [Math]::Max(0, $stateAfterKill.byteOffset - $resumeSafetyMarginBytes)
                 $expectedResumeSeekPosition -= ($expectedResumeSeekPosition % $script:TransportStreamPacketSizeBytes)
-                $expectedResumeSeekPosition | Should -BeLessOrEqual $actualReceivedLengthBeforeKill
+                $expectedResumeSeekPosition | Should -BeLessOrEqual $receivedLengthBeforeKill
+            } else {
+                # The kill landed after the switch had committed file 002. The commit order
+                # (D-05) guarantees file 001 was fully drained before that, so the restarted
+                # pusher simply resumes file 002.
+                Wait-ForPusher -Pusher $pusher2 -What 'the new recording reaches the receiver' -Condition {
+                    (Get-FileLength $case.Received002Path) -ge (4 * $script:WriterChunkSizeBytes)
+                }
             }
+            Stop-TestPusherProcess -Pusher $pusher2
 
-            # Structural playability of the resumed output (same convention as the
-            # existing hard-kill Describe -- ffmpeg -c copy regenerates TS container
-            # framing on every fresh input session, so byte-exact comparison does not
-            # apply to a resumed session's output).
-            $receivedAfterResumeProbe = & ffprobe -v error -show_entries stream=codec_type -of csv=p=0 $receivedAfterResumePath 2>&1
-            $LASTEXITCODE | Should -Be 0
-            $receivedAfterResumeProbe | Should -Not -BeNullOrEmpty
+            # ffmpeg -c copy regenerates TS framing for every fresh session, so the resumed
+            # output is checked for being playable, not byte by byte.
+            Get-FileLength $case.Received002Path | Should -BeGreaterThan 0
+            Assert-PlayableStream -Path $case.Received002Path
 
-            # Whichever path was taken, the resumed session must end up fully on file 002
-            # (rotation resolved) with a well-formed committed offset.
-            $finalState = Restore-PusherOffset -StateFilePath $statePath
-            $finalState.file | Should -Be $recording002Path
+            # Whichever path was taken, the resumed session ends up on file 002 with a
+            # well-formed committed offset.
+            $finalState = Restore-PusherOffset -StateFilePath $case.StatePath
+            $finalState.file | Should -Be $case.Recording002Path
             ($finalState.byteOffset % $script:TransportStreamPacketSizeBytes) | Should -Be 0
         } finally {
-            if ($pusherHandle1 -and -not $pusherHandle1.Process.HasExited) {
-                Stop-Process -Id $pusherHandle1.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle1.Process.WaitForExit(5000) | Out-Null
-            }
-            if ($pusherHandle2 -and -not $pusherHandle2.Process.HasExited) {
-                Stop-Process -Id $pusherHandle2.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle2.Process.WaitForExit(5000) | Out-Null
-            }
-            Stop-ValidMpegtsGrowthWriter -Writer $writer1
-            if ($writer2) { Stop-ValidMpegtsGrowthWriter -Writer $writer2 }
-            if (-not $listenerBeforeKill.HasExited) { Stop-SrtListener -Process $listenerBeforeKill }
-            if ($listenerAfterResume -and -not $listenerAfterResume.HasExited) { Stop-SrtListener -Process $listenerAfterResume }
-            Remove-Item -LiteralPath $testPusherPath1 -Force -ErrorAction SilentlyContinue
-            if ($testPusherPath2) { Remove-Item -LiteralPath $testPusherPath2 -Force -ErrorAction SilentlyContinue }
+            Remove-TestPusher -Pusher $pusher1 -PusherScriptPath $null
+            Remove-TestPusher -Pusher $pusher2 -PusherScriptPath $pusherScriptPath
+            foreach ($writer in @($writer1, $writer2)) { if ($writer) { Stop-ValidMpegtsGrowthWriter -Writer $writer } }
+            foreach ($listener in @($listenerBeforeKill, $listenerAfterResume)) { if ($listener) { Stop-SrtListener -Process $listener } }
         }
     }
 
     It 'pause not stop: a brief growth stall with OBS reported alive does NOT trigger end-of-service (ROT-02)' {
-        # Per-scenario unique work directory -- see rationale comment above.
-        $testWorkDirectory   = Join-Path $TestDrive ("case-{0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-        New-Item -ItemType Directory -Path $testWorkDirectory -Force | Out-Null
-        $samplePath          = Join-Path $testWorkDirectory 'sample.ts'
-        $recordingFolderPath = Join-Path $testWorkDirectory 'recordings'
-        New-Item -ItemType Directory -Path $recordingFolderPath -Force | Out-Null
-        $recordingPath = Join-Path $recordingFolderPath 'recording-001.ts'
-        $receivedPath  = Join-Path $testWorkDirectory 'received.ts'
-        $statePath     = Join-Path $testWorkDirectory 'offset.json'
-        New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
-
-        $listenPort                        = Get-Random -Minimum 20000 -Maximum 40000
-        $pauseAfterSeconds                 = 3
-        $pauseDurationSeconds               = 6
-        $growthStallSustainedWindowSeconds = 2   # short, tuned window (test-only override, matches production D-19 tuning convention)
-        $writer   = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath -IntervalMilliseconds 300 -ChunkSizeBytes 18800 `
-            -TotalDurationSeconds 30 -PauseAfterSeconds $pauseAfterSeconds -PauseDurationSeconds $pauseDurationSeconds
-        $listener = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
-
-        $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RecordingFilenameGlob 'recording-*.ts' `
-            -RelayPort $listenPort -StateFilePath $statePath -GrowthStallSustainedWindowSeconds $growthStallSustainedWindowSeconds `
+        $case = New-RotationCase
+        $growthStallSustainedWindowSeconds = 2
+        $writer = $null; $listener = $null; $pusher = $null
+        $pusherScriptPath = New-TestTunedPusherCopy -RecordingFilePath $case.Recording001Path -RecordingFilenameGlob 'recording-*.ts' `
+            -RelayPort $case.RelayPort -StateFilePath $case.StatePath -GrowthStallSustainedWindowSeconds $growthStallSustainedWindowSeconds `
             -ObsLivenessOverrideLiteral '{ $true }'
-        $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 800
-            $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
-
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # Wait past the ENTIRE pause window (writer stays alive, file stops growing)
-            # plus a margin well beyond the tuned sustained-stall window -- if
-            # pause-not-stop were broken, the pusher would already have declared
-            # end-of-service and exited well before this point.
-            Start-Sleep -Seconds ($pauseAfterSeconds + $pauseDurationSeconds + 2)
-
-            $pusherHandle.Process.HasExited | Should -BeFalse -Because 'a brief growth stall with OBS liveness forced true must never be treated as end-of-service (D-07/D-08)'
-            $writer.Process.HasExited | Should -BeFalse -Because 'the writer itself never exits during pause-not-stop, only its file growth pauses'
-
-            # Growth resumes on its own once the pause window elapses (TestHelpers' own
-            # writer behavior) -- confirm the pusher is still actively streaming
-            # afterwards, not just idly alive.
-            $receivedLengthBeforeResume = (Get-Item -LiteralPath $receivedPath -ErrorAction SilentlyContinue).Length
-            if (-not $receivedLengthBeforeResume) { $receivedLengthBeforeResume = 0 }
-            $resumedGrowth = Wait-ForFileGrowth -Path $receivedPath -TimeoutMilliseconds 15000 -MinimumLength ($receivedLengthBeforeResume + 1)
-            $resumedGrowth | Should -BeTrue
-            $pusherHandle.Process.HasExited | Should -BeFalse
-
-            Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-            $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            Stop-ValidMpegtsGrowthWriter -Writer $writer
-
-            $listener.WaitForExit(8000) | Out-Null
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-        } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
+            $listener = Start-SrtListener -Port $case.RelayPort -OutputPath $case.Received001Path
+            $writer   = Start-ValidMpegtsGrowthWriter -SamplePath $script:SamplePath -TargetFilePath $case.Recording001Path
+            $pusher   = Start-TestPusherProcess -PusherScriptPath $pusherScriptPath
+            Wait-ForPusher -Pusher $pusher -What 'the recording reaches the receiver' -Condition {
+                (Get-FileLength $case.Received001Path) -ge $script:WriterChunkSizeBytes
             }
-            Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+
+            # The stall has to last three times the window on the pusher's OWN clock, which it
+            # publishes with its stats: if pause-not-stop were broken, it would have declared
+            # end-of-service and exited by then.
+            Suspend-ValidMpegtsGrowthWriter -Writer $writer
+            $pausedLength = Get-FileLength $case.Recording001Path
+            $pauseStartEpochSeconds = (Read-PusherStats -StatsFilePath $case.StatsPath).updatedEpochSeconds
+            Wait-ForPusher -Pusher $pusher -What 'the pusher lives through a stall longer than its window' -Condition {
+                $stats = Read-PusherStats -StatsFilePath $case.StatsPath
+                $stats -and ($stats.updatedEpochSeconds - $pauseStartEpochSeconds) -ge (3 * $growthStallSustainedWindowSeconds)
+            }
+            Get-FileLength $case.Recording001Path | Should -Be $pausedLength -Because 'the growth must really have stalled'
+            $writer.Process.HasExited | Should -BeFalse -Because 'OBS itself never stops during a pause'
+            (Read-PusherStats -StatsFilePath $case.StatsPath).pusherState | Should -Be 'Streaming' -Because 'a growth stall with OBS alive must never be treated as end-of-service (D-07/D-08)'
+
+            # Actively streaming afterwards, not just idly alive.
+            Resume-ValidMpegtsGrowthWriter -Writer $writer
+            Wait-ForPusher -Pusher $pusher -What 'bytes recorded after the pause reach the receiver' -Condition {
+                (Get-FileLength $case.Received001Path) -gt $pausedLength
+            }
+            $pusher.Process.HasExited | Should -BeFalse
+        } finally {
+            Remove-TestPusher -Pusher $pusher -PusherScriptPath $pusherScriptPath
+            if ($writer) { Stop-ValidMpegtsGrowthWriter -Writer $writer }
+            if ($listener) { Stop-SrtListener -Process $listener }
         }
     }
 
     It 'clean finish: pusher drains the final tail and exits with exit 0 at true end-of-service (ROT-02)' {
-        # Per-scenario unique work directory -- see rationale comment above.
-        $testWorkDirectory   = Join-Path $TestDrive ("case-{0}" -f ([Guid]::NewGuid().ToString('N').Substring(0, 8)))
-        New-Item -ItemType Directory -Path $testWorkDirectory -Force | Out-Null
-        $samplePath          = Join-Path $testWorkDirectory 'sample.ts'
-        $recordingFolderPath = Join-Path $testWorkDirectory 'recordings'
-        New-Item -ItemType Directory -Path $recordingFolderPath -Force | Out-Null
-        $recordingPath = Join-Path $recordingFolderPath 'recording-001.ts'
-        $receivedPath  = Join-Path $testWorkDirectory 'received.ts'
-        $statePath     = Join-Path $testWorkDirectory 'offset.json'
-        New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
-
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
-        $growthStallSustainedWindowSeconds = 2   # short, tuned window
-        $writer   = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 6
-        $listener = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
-
-        $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RecordingFilenameGlob 'recording-*.ts' `
-            -RelayPort $listenPort -StateFilePath $statePath -GrowthStallSustainedWindowSeconds $growthStallSustainedWindowSeconds `
-            -ObsLivenessOverrideLiteral '{ $false }'
-        $pusherHandle = $null
+        $case = New-RotationCase
+        $writer = $null; $listener = $null; $pusher = $null
+        # OBS counts as alive until this test closes it, so that a slow moment of the writer
+        # cannot look like the end of the service.
+        $pusherScriptPath = New-TestTunedPusherCopy -RecordingFilePath $case.Recording001Path -RecordingFilenameGlob 'recording-*.ts' `
+            -RelayPort $case.RelayPort -RelayProtocol 'tcp' -StateFilePath $case.StatePath -GrowthStallSustainedWindowSeconds 2 `
+            -ObsLivenessOverrideLiteral "{ -not (Test-Path -LiteralPath '$($case.ObsClosedPath)') }"
         try {
-            Start-Sleep -Milliseconds 800
-            $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
-
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # True end-of-service: the writer stops entirely (never resumes) and OBS
-            # liveness is forced $false -- both signals agree (D-07).
-            $writer.Process.WaitForExit(15000) | Out-Null
-            $finalFileLength = (Get-Item -LiteralPath $recordingPath).Length
-            $finalFileLength | Should -BeGreaterThan 0
-
-            # The pusher must detect this itself and exit ON ITS OWN -- no external
-            # Stop-Process here (the exact "no zombie loop" gate, D-11/Pitfall 1).
-            # Bounded wait well beyond the tuned sustained-stall window so this fails
-            # loudly (not hang the whole suite) if the pusher never notices.
-            $exitedOnItsOwn = $pusherHandle.Process.WaitForExit(30000)
-            $exitedOnItsOwn | Should -BeTrue -Because 'the pusher must self-exit at true end-of-service, never loop forever (Pitfall 1)'
-            $pusherHandle.Process.ExitCode | Should -Be 0
-
-            $listener.WaitForExit(8000) | Out-Null
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-
-            $committedState = Restore-PusherOffset -StateFilePath $statePath
-            $committedState.file | Should -Be $recordingPath
-            $committedState.byteOffset | Should -Be $finalFileLength -Because 'the final tail must be fully drained before a clean exit (D-11)'
-
-            $receivedLength = (Get-Item -LiteralPath $receivedPath -ErrorAction SilentlyContinue).Length
-            $receivedLength | Should -BeGreaterThan 0
-            # Same measured container-framing tolerance as the rotation scenarios above --
-            # this site carried the identical unsatisfiable assertion (the committed offset
-            # is the full drained file length, which the receiving ffmpeg re-frames).
-            Test-DeliveredPrefixIntact -SourcePath $recordingPath -ReceivedPath $receivedPath -ExpectedDeliveredLength $committedState.byteOffset | Should -BeTrue
-
-            $receivedProbe = & ffprobe -v error -show_entries stream=codec_type -of csv=p=0 $receivedPath 2>&1
-            $LASTEXITCODE | Should -Be 0
-            $receivedProbe | Should -Not -BeNullOrEmpty
-        } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-Process -Id $pusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
+            $listener = Start-TcpListener -Port $case.RelayPort -OutputPath $case.Received001Path
+            $writer   = Start-ValidMpegtsGrowthWriter -SamplePath $script:SamplePath -TargetFilePath $case.Recording001Path
+            $pusher   = Start-TestPusherProcess -PusherScriptPath $pusherScriptPath
+            Wait-ForPusher -Pusher $pusher -What 'the recording reaches the receiver' -Condition {
+                (Get-FileLength $case.Received001Path) -ge $script:WriterChunkSizeBytes
             }
-            Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+
+            # True end-of-service: the recording ends and OBS is gone (D-07).
+            Complete-ValidMpegtsGrowthWriter -Writer $writer
+            $finalFileLength = Get-FileLength $case.Recording001Path
+            New-Item -ItemType File -Path $case.ObsClosedPath | Out-Null
+
+            # The pusher must notice this itself and exit ON ITS OWN (D-11/Pitfall 1).
+            Wait-ForPusher -Pusher $pusher -What 'the pusher exits by itself at end-of-service' -Condition { $pusher.Process.HasExited }
+            $pusher.Process.ExitCode | Should -Be 0
+            Wait-ReceiverEnd -Process $listener
+
+            $committedState = Restore-PusherOffset -StateFilePath $case.StatePath
+            $committedState.file | Should -Be $case.Recording001Path
+            $committedState.byteOffset | Should -Be $finalFileLength -Because 'the final tail must be fully drained before a clean exit (D-11)'
+            Test-DeliveredPrefixIntact -SourcePath $case.Recording001Path -ReceivedPath $case.Received001Path -ExpectedDeliveredLength $finalFileLength | Should -BeTrue
+            Assert-PlayableStream -Path $case.Received001Path
+        } finally {
+            Remove-TestPusher -Pusher $pusher -PusherScriptPath $pusherScriptPath
+            if ($writer) { Stop-ValidMpegtsGrowthWriter -Writer $writer }
+            if ($listener) { Stop-SrtListener -Process $listener }
         }
     }
 }

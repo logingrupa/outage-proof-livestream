@@ -1,5 +1,5 @@
 # ControlFlag.psm1
-# Sole owner of the {desired: stopped|streaming} control flag -- the seam between an
+# Sole owner of the {desired: stopped|stopped-now|streaming} control flag -- the seam between an
 # explicit operator command (start.ps1 / stop.ps1, and Phase 5's dashboard Start
 # button) and supervisor.ps1's run loop. Persisted atomically via
 # write-temp-then-rename, exactly as OffsetStore.psm1 persists the byte offset (D-08).
@@ -41,8 +41,15 @@
 # A corrupt control file is also self-healing -- the operator's next Start writes a
 # valid file over it atomically.
 #
+# 'stopped' is Finish: send everything, then exit. 'stopped-now' is Stop now: YouTube must
+# not play the rest. Only RELAY_PROTOCOL=confirmed can carry out Stop now; for the older
+# transports it is an ordinary stop.
+#
 # Exports: Get-PusherDesiredState, Test-PusherExplicitStopRequested,
-#          Set-PusherDesiredState, Get-PusherControlFilePath
+#          Get-PusherOperatorRequest, Read-PusherControlSnapshot,
+#          Test-PusherLaunchWanted, Set-PusherDesiredState,
+#          Set-PusherDesiredStateIfUnchanged, Request-PusherFinish,
+#          Get-PusherControlFilePath
 
 Set-StrictMode -Version Latest
 
@@ -52,9 +59,14 @@ Set-StrictMode -Version Latest
 # -Force: a re-import would reset Logging's already-configured LogDirectory back to
 # its module default, redirecting an in-flight service's logs mid-run.
 Import-Module (Join-Path $PSScriptRoot 'Logging.psm1')
+Import-Module (Join-Path $PSScriptRoot 'DeliveryMarkers.psm1')
 
 $script:DesiredStateStopped = 'stopped'
+$script:DesiredStateStoppedNow = 'stopped-now'
 $script:DesiredStateStreaming = 'streaming'
+$script:LockMaximumAttempts = 100
+$script:MoveMaximumAttempts = 5
+$script:WriteRetryDelayMilliseconds = 20
 
 function Get-PusherControlFilePath {
     <#
@@ -75,54 +87,51 @@ function Get-PusherControlFilePath {
     return (Join-Path $ScriptRoot 'state/control.json')
 }
 
-function Read-PusherControlFileDesiredValue {
+function Read-PusherControlSnapshot {
     <#
     .SYNOPSIS
-    Private (never exported): returns the `desired` value exactly as it is written on
-    disk, or $null when there is nothing trustworthy to read -- no file (a fresh boot),
-    empty file, corrupt JSON, no `desired` property, or any read error.
+    One read of the control file, so that the request and its token always belong together.
+    Never throws, never logs (see the module header for both).
 
-    $null means NO SIGNAL, and deliberately nothing more than that. The two public
-    readers map $null to OPPOSITE answers (see the module header), so this function
-    must not resolve it on their behalf: the single parse lives here so the two
-    readers can never drift apart on what the file says, while each keeps ownership
-    of what to do when the file says nothing.
-
-    Never throws, never logs (see module header for both).
+    .OUTPUTS
+    PSCustomObject: Token identifies this exact write, for Set-PusherDesiredStateIfUnchanged
+    ('' = no file, $null = could not be read just now). Request is 'streaming', 'stopped' or
+    'stopped-now', or $null when the file says nothing recognisable.
     #>
     [CmdletBinding()]
+    [OutputType([pscustomobject])]
     param(
         [Parameter(Mandatory)] [string] $ControlFilePath
     )
 
-    if (-not (Test-Path -LiteralPath $ControlFilePath)) {
-        return $null
-    }
-
-    # The whole body is wrapped so this function genuinely never throws on untrusted
-    # persisted state (OffsetStore's Restore-PusherOffset / Resolve-ResumeOffset
-    # never-throw contract). The expected malformed cases below are each handled by
-    # an explicit guard rather than by falling into this catch -- a catch that is
-    # load-bearing for ordinary inputs hides the unexpected ones it exists to catch.
     try {
-        # .NET static file APIs resolve relative paths against the process CWD, not
-        # the PowerShell location (WR-03) -- and a Scheduled Task's CWD is
-        # %windir%\system32.
+        # .NET resolves relative paths against the process directory (WR-03).
         $absoluteControlFilePath = [System.IO.Path]::GetFullPath($ControlFilePath)
-        $rawControlJson = [System.IO.File]::ReadAllText($absoluteControlFilePath)
-        if ([string]::IsNullOrWhiteSpace($rawControlJson)) {
-            return $null
-        }
-
-        $control = $rawControlJson | ConvertFrom-Json
-        $desiredProperty = $control.PSObject.Properties['desired']
-        if (-not $desiredProperty) {
-            return $null
-        }
-        return $desiredProperty.Value
+        if (-not [System.IO.File]::Exists($absoluteControlFilePath)) { return [pscustomobject]@{ Token = ''; Request = $null } }
+        $controlText = [System.IO.File]::ReadAllText($absoluteControlFilePath)
     } catch {
-        return $null
+        return [pscustomobject]@{ Token = $null; Request = $null }
     }
+    return [pscustomobject]@{ Token = $controlText; Request = ConvertTo-OperatorRequest -ControlText $controlText }
+}
+
+function ConvertTo-OperatorRequest {
+    <#
+    .SYNOPSIS
+    Private: the request in the control file's text, or $null for anything not positively
+    recognised: empty, corrupt, no `desired`, or a `desired` that is a list or an object.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [AllowEmptyString()] [string] $ControlText)
+
+    try {
+        $desiredProperty = ($ControlText | ConvertFrom-Json).PSObject.Properties['desired']
+    } catch {
+        return $null   # corrupt text is no signal; the callers choose the safe answer
+    }
+    if (-not $desiredProperty -or $desiredProperty.Value -isnot [string]) { return $null }
+    if ($desiredProperty.Value -notin @($script:DesiredStateStreaming, $script:DesiredStateStopped, $script:DesiredStateStoppedNow)) { return $null }
+    return $desiredProperty.Value
 }
 
 function Get-PusherDesiredState {
@@ -144,8 +153,8 @@ function Get-PusherDesiredState {
         [Parameter(Mandatory)] [string] $ControlFilePath
     )
 
-    $desiredValue = Read-PusherControlFileDesiredValue -ControlFilePath $ControlFilePath
-    if ($desiredValue -eq $script:DesiredStateStreaming) {
+    $request = (Read-PusherControlSnapshot -ControlFilePath $ControlFilePath).Request
+    if ($request -eq $script:DesiredStateStreaming) {
         return $script:DesiredStateStreaming
     }
     return $script:DesiredStateStopped
@@ -156,7 +165,7 @@ function Test-PusherExplicitStopRequested {
     .SYNOPSIS
     Answers the OTHER question: "did the operator ask a RUNNING pusher to stop?".
     Returns $true ONLY when the control file exists, parses, and explicitly says
-    desired='stopped'. Missing file, empty file, corrupt JSON, absent property,
+    desired='stopped' or 'stopped-now'. Missing file, empty file, corrupt JSON, absent property,
     unrecognised value, or any read error all return $false -- NO SIGNAL, keep
     streaming. Never throws, never logs.
 
@@ -177,18 +186,109 @@ function Test-PusherExplicitStopRequested {
         [Parameter(Mandatory)] [string] $ControlFilePath
     )
 
-    $desiredValue = Read-PusherControlFileDesiredValue -ControlFilePath $ControlFilePath
-    # -is [string] before the comparison: a `desired` deserialised as an array or an
-    # object would make a bare -eq return a truthy filtered collection rather than a
-    # bool, i.e. would end a live service on a malformed value. The bias here is always
-    # "anything I do not positively recognise is not a stop".
-    return ($desiredValue -is [string] -and $desiredValue -eq $script:DesiredStateStopped)
+    $operatorRequest = Get-PusherOperatorRequest -ControlFilePath $ControlFilePath
+    return $operatorRequest -in @($script:DesiredStateStopped, $script:DesiredStateStoppedNow)
+}
+
+function Get-PusherOperatorRequest {
+    <#
+    .SYNOPSIS
+    What the operator last asked for, exactly: 'streaming', 'stopped' or 'stopped-now', or
+    $null when the file says nothing recognisable. $null is no signal, never a stop.
+    Never throws, never logs.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)] [string] $ControlFilePath
+    )
+
+    return (Read-PusherControlSnapshot -ControlFilePath $ControlFilePath).Request
+}
+
+function Test-PusherLaunchWanted {
+    <#
+    .SYNOPSIS
+    $true when a pusher is needed: to stream, to deliver a Stop now, or to go on with a
+    Finish whose pusher died. Stop now matters after Finish: the pusher has exited while
+    YouTube still plays the buffer, so somebody must start one to tell the VPS. Only RELAY_PROTOCOL=confirmed can
+    do that; the older transports would send the backlog instead.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [string] $ControlFilePath,
+        [AllowEmptyString()] [string] $RelayProtocol = ''
+    )
+
+    if ((Get-PusherDesiredState -ControlFilePath $ControlFilePath) -eq 'streaming') { return $true }
+    if ($RelayProtocol -ne 'confirmed') { return $false }
+
+    $operatorRequest = Get-PusherOperatorRequest -ControlFilePath $ControlFilePath
+    if ($operatorRequest -eq 'stopped-now') { return $true }
+    return $operatorRequest -eq 'stopped' -and (Test-DeliveryMarker -StateDirectory (Split-Path -Parent $ControlFilePath) -Kind FinishPending)
+}
+
+function Enter-ControlFileLock {
+    <#
+    .SYNOPSIS
+    Private: makes the caller the only writer of the control file until the returned stream
+    is disposed. The lock is the open handle, which Windows closes with its process; a lock
+    file left on the disk blocks nobody.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.IO.FileStream])]
+    param([Parameter(Mandatory)] [string] $ControlFilePath)
+
+    [System.IO.Directory]::CreateDirectory((Split-Path -Parent $ControlFilePath)) | Out-Null
+    foreach ($attempt in 1..$script:LockMaximumAttempts) {
+        try {
+            return [System.IO.FileStream]::new("$ControlFilePath.lock", 'OpenOrCreate', 'ReadWrite', 'None', 1, 'DeleteOnClose')
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $lastFailure = $_
+        }
+        Start-Sleep -Milliseconds $script:WriteRetryDelayMilliseconds
+    }
+    throw $lastFailure
+}
+
+function Write-ControlFile {
+    <#
+    .SYNOPSIS
+    Private: replaces the control file atomically. The caller holds the lock. The revision
+    makes every write distinguishable, so pressing Start twice counts as two writes.
+
+    The rename can fail for a moment while a virus scanner or indexer holds the file, so it
+    is tried again. When it keeps failing, the previous file is intact and this throws.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] [string] $ControlFilePath,
+        [Parameter(Mandatory)] [string] $DesiredState
+    )
+
+    $temporaryPath = Join-Path (Split-Path -Parent $ControlFilePath) ("control.{0}.tmp" -f [Guid]::NewGuid())
+    $payload = [ordered]@{ desired = $DesiredState; revision = [Guid]::NewGuid().ToString('N') } | ConvertTo-Json -Compress
+    [System.IO.File]::WriteAllText($temporaryPath, $payload)
+    foreach ($attempt in 1..$script:MoveMaximumAttempts) {
+        try {
+            [System.IO.File]::Move($temporaryPath, $ControlFilePath, $true)
+            Write-Log -Level Info -Message "Desired state set to '$DesiredState' in '$ControlFilePath'"
+            return
+        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
+            $lastFailure = $_
+        }
+        Start-Sleep -Milliseconds $script:WriteRetryDelayMilliseconds
+    }
+    Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+    throw $lastFailure
 }
 
 function Set-PusherDesiredState {
     <#
     .SYNOPSIS
-    Atomically persists {desired} to ControlFilePath: writes a temp file in the same
+    An operator command: persists {desired} to ControlFilePath whatever it said before.
+    Atomic: writes a temp file in the same
     directory, then renames it over the final path with the single-syscall atomic
     replace [System.IO.File]::Move(src, dst, overwrite:$true) (MoveFileEx +
     MOVEFILE_REPLACE_EXISTING) -- unlike Move-Item -Force, which is delete-then-move
@@ -204,45 +304,62 @@ function Set-PusherDesiredState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string] $ControlFilePath,
-        [Parameter(Mandatory)] [ValidateSet('stopped', 'streaming')] [string] $DesiredState
+        [Parameter(Mandatory)] [ValidateSet('stopped', 'stopped-now', 'streaming')] [string] $DesiredState
     )
 
     $absoluteControlFilePath = [System.IO.Path]::GetFullPath($ControlFilePath)
-    $controlDirectory = Split-Path -Parent $absoluteControlFilePath
-    if ($controlDirectory -and -not (Test-Path -LiteralPath $controlDirectory)) {
-        New-Item -ItemType Directory -Path $controlDirectory -Force | Out-Null
+    $lock = Enter-ControlFileLock -ControlFilePath $absoluteControlFilePath
+    try {
+        Write-ControlFile -ControlFilePath $absoluteControlFilePath -DesiredState $DesiredState
+    } finally {
+        $lock.Dispose()
     }
-
-    $temporaryPath = Join-Path $controlDirectory ("control.{0}.tmp" -f [Guid]::NewGuid())
-    $payload = @{ desired = $DesiredState } | ConvertTo-Json -Compress
-    [System.IO.File]::WriteAllText($temporaryPath, $payload)
-
-    # The atomic replace can transiently fail with "Access to the path is denied" when
-    # a scanner (Windows Defender real-time, Search indexer, a backup agent) holds a
-    # momentary handle on the destination -- observed against Save-PusherOffset's live
-    # per-250ms commit cadence, and the same discipline applies here. The failure is
-    # transient (clears in a few ms), so retry with a short backoff. The write stays
-    # atomic: the temp file is already fully written, and on total exhaustion the
-    # PREVIOUS good control file is still intact (we never deleted it), so the worst
-    # case is a rejected operator command that reports itself loudly, never a
-    # corrupt/missing control file. A persistent denial (a real ACL problem) still
-    # throws after the final attempt.
-    $maximumMoveAttempts = 5
-    $moveBackoffMilliseconds = 20
-    for ($attempt = 1; ; $attempt++) {
-        try {
-            [System.IO.File]::Move($temporaryPath, $absoluteControlFilePath, $true)
-            break
-        } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
-            if ($attempt -ge $maximumMoveAttempts) {
-                if (Test-Path -LiteralPath $temporaryPath) { Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue }
-                throw
-            }
-            Start-Sleep -Milliseconds $moveBackoffMilliseconds
-        }
-    }
-
-    Write-Log -Level Info -Message "Desired state set to '$DesiredState' in '$absoluteControlFilePath'"
 }
 
-Export-ModuleMember -Function Get-PusherDesiredState, Test-PusherExplicitStopRequested, Set-PusherDesiredState, Get-PusherControlFilePath
+function Request-PusherFinish {
+    <#
+    .SYNOPSIS
+    The operator's Finish, for stop.ps1 and the dashboard. When a service was running it also
+    marks the Finish as pending, before it changes the flag: the pusher may have crashed a
+    moment ago, and then only the marker makes the supervisor start one to send the rest.
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string] $ControlFilePath)
+
+    if ((Get-PusherOperatorRequest -ControlFilePath $ControlFilePath) -eq $script:DesiredStateStreaming) {
+        Set-DeliveryMarker -StateDirectory (Split-Path -Parent $ControlFilePath) -Kind FinishPending
+    }
+    Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState $script:DesiredStateStopped
+}
+
+function Set-PusherDesiredStateIfUnchanged {
+    <#
+    .SYNOPSIS
+    For a program that ends a phase: changes the flag only if it is still the very write that
+    ExpectedToken came from (Read-PusherControlSnapshot). An operator command given in the
+    meantime therefore always wins, also when it repeats the old value.
+
+    .OUTPUTS
+    Bool: $true when the flag was changed.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)] [string] $ControlFilePath,
+        [Parameter(Mandatory)] [AllowEmptyString()] [string] $ExpectedToken,
+        [Parameter(Mandatory)] [ValidateSet('stopped', 'stopped-now', 'streaming')] [string] $DesiredState
+    )
+
+    $absoluteControlFilePath = [System.IO.Path]::GetFullPath($ControlFilePath)
+    $lock = Enter-ControlFileLock -ControlFilePath $absoluteControlFilePath
+    try {
+        $currentToken = (Read-PusherControlSnapshot -ControlFilePath $absoluteControlFilePath).Token
+        if ($null -eq $currentToken -or $currentToken -cne $ExpectedToken) { return $false }
+        Write-ControlFile -ControlFilePath $absoluteControlFilePath -DesiredState $DesiredState
+        return $true
+    } finally {
+        $lock.Dispose()
+    }
+}
+
+Export-ModuleMember -Function Request-PusherFinish, Test-PusherLaunchWanted, Get-PusherDesiredState, Test-PusherExplicitStopRequested, Get-PusherOperatorRequest, Read-PusherControlSnapshot, Set-PusherDesiredState, Set-PusherDesiredStateIfUnchanged, Get-PusherControlFilePath

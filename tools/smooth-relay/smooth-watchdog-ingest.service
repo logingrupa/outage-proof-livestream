@@ -1,0 +1,9 @@
+[Unit]
+# Publishes the reader-health counters once per minute (smooth-watchdog-ingest.timer). It no longer
+# restarts the ingest; WatchdogSec= in smooth-ingest-tcp.service does that.
+Description=smooth-relay reader health counters for the dashboard
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/smooth-relay/env
+ExecStart=/opt/smooth-relay/smooth-watchdog-ingest.sh

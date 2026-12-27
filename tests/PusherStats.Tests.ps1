@@ -27,73 +27,6 @@ BeforeAll {
     $script:StatsStoreModulePath  = Join-Path $script:RepoRootPath 'lib/StatsStore.psm1'
     $script:ControlFlagModulePath = Join-Path $script:RepoRootPath 'lib/ControlFlag.psm1'
     $script:TestHelpersModulePath = Join-Path $PSScriptRoot 'TestHelpers.psm1'
-
-    function Start-TestPusherProcess {
-        <#
-        .SYNOPSIS
-        Launches a test-tuned pusher.ps1 copy as a detached pwsh process with
-        stdout/stderr redirected to temp files for post-mortem debugging. Same
-        convention as Integration.KillAndResume.Tests.ps1 / Integration.ExplicitStop.Tests.ps1.
-        #>
-        param([Parameter(Mandatory)] [string] $PusherScriptPath)
-
-        $stdoutPath = [System.IO.Path]::GetTempFileName()
-        $stderrPath = [System.IO.Path]::GetTempFileName()
-        $processHandle = Start-Process -FilePath 'pwsh' `
-            -ArgumentList @('-NoProfile', '-File', $PusherScriptPath) `
-            -WorkingDirectory $script:RepoRootPath -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-
-        return [PSCustomObject]@{ Process = $processHandle; StdOutPath = $stdoutPath; StdErrPath = $stderrPath }
-    }
-
-    function Wait-ForFileToExist {
-        param(
-            [Parameter(Mandatory)] [string] $Path,
-            [int] $TimeoutMilliseconds = 15000,
-            [int] $PollMilliseconds = 100
-        )
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds -and -not (Test-Path -LiteralPath $Path)) {
-            Start-Sleep -Milliseconds $PollMilliseconds
-        }
-        return (Test-Path -LiteralPath $Path)
-    }
-
-    function Wait-ForLogPatternInFiles {
-        <#
-        .SYNOPSIS
-        Polls the given redirected-stdout/stderr files until one contains Pattern, or
-        times out. Same convention as Integration.KillAndResume.Tests.ps1.
-        #>
-        param(
-            [Parameter(Mandatory)] [string[]] $Paths,
-            [Parameter(Mandatory)] [string] $Pattern,
-            [int] $TimeoutMilliseconds = 30000,
-            [int] $PollMilliseconds = 300
-        )
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        while ($stopwatch.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
-            foreach ($path in $Paths) {
-                if (Test-Path -LiteralPath $path) {
-                    $content = Get-Content -LiteralPath $path -Raw -ErrorAction SilentlyContinue
-                    if ($content -and ($content -match $Pattern)) {
-                        return $true
-                    }
-                }
-            }
-            Start-Sleep -Milliseconds $PollMilliseconds
-        }
-        return $false
-    }
-
-    function Stop-TestPusherProcessIfRunning {
-        param($PusherHandle)
-        if ($PusherHandle -and -not $PusherHandle.Process.HasExited) {
-            Stop-Process -Id $PusherHandle.Process.Id -Force -ErrorAction SilentlyContinue
-            $PusherHandle.Process.WaitForExit(5000) | Out-Null
-        }
-    }
 }
 
 Describe 'Publish-PusherStats forwarding (DASH-08 backend, Task 2)' -Tag 'Quick' {
@@ -375,8 +308,8 @@ Describe 'PusherStats' -Tag 'Quick' {
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 30 -VideoSize '320x240' -FrameRate 25 | Out-Null
         New-Item -ItemType File -Path $recordingPath -Force | Out-Null
 
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
-        $writer     = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 25
+        $listenPort = Get-FreeRelayPort
+        $writer     = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
         $listener   = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
@@ -385,10 +318,9 @@ Describe 'PusherStats' -Tag 'Quick' {
             -StateFilePath $statePath -ControlFilePath $controlPath
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 800
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForFileToExist -Path $statsPath -TimeoutMilliseconds 15000) | Should -BeTrue
+            Wait-ForPusher -Pusher $pusherHandle -What 'the first stats' -Condition { Read-PusherStats -StatsFilePath $statsPath }
 
             $firstStats = Read-PusherStats -StatsFilePath $statsPath
             $firstStats | Should -Not -BeNullOrEmpty
@@ -414,18 +346,18 @@ Describe 'PusherStats' -Tag 'Quick' {
             $firstStats.updatedEpochSeconds | Should -BeOfType [double]
             $firstStats.staleAfterEpochSeconds | Should -BeOfType [double]
 
-            # Sample repeatedly across a short streaming window: proves offset/length
-            # advance (Test 2), pusherState is Streaming (Test 3), sendBytesPerSecond
-            # diverges from recordBytesPerSecond at least once (Test 5, the pusher
-            # deliberately buffers 1-2s behind live before its first accepted byte,
-            # D-11/D-12 -- New-TestTunedPusherCopy's default TargetLow/HighSeconds is
-            # 1/2s), and cumulativeReconnectCount never decreases (Test 6).
+            # Sample until the run has shown everything the tests below are about: offset and
+            # length advance (Test 2), pusherState is Streaming (Test 3) and sendBytesPerSecond
+            # differs from recordBytesPerSecond (Test 5: the pusher deliberately stays 1-2s
+            # behind live before its first accepted byte, D-11/D-12).
             $samples = [System.Collections.Generic.List[object]]::new()
             $samples.Add($firstStats)
-            for ($i = 0; $i -lt 7; $i++) {
-                Start-Sleep -Milliseconds 400
+            Wait-ForPusher -Pusher $pusherHandle -What 'stats that show a moving stream' -Condition {
                 $sample = Read-PusherStats -StatsFilePath $statsPath
                 if ($sample) { $samples.Add($sample) }
+                $newest = $samples[-1]
+                $newest.offsetBytes -gt $firstStats.offsetBytes -and $newest.fileLengthBytes -gt $firstStats.fileLengthBytes -and
+                    ($samples | Where-Object { $_.sendBytesPerSecond -ne $_.recordBytesPerSecond })
             }
             $samples.Count | Should -BeGreaterThan 1
 
@@ -436,7 +368,7 @@ Describe 'PusherStats' -Tag 'Quick' {
             foreach ($sample in $samples) {
                 $sample.offsetBytes | Should -BeLessOrEqual $sample.fileLengthBytes
             }
-            $samples[-1].offsetBytes | Should -BeGreaterOrEqual $samples[0].offsetBytes
+            $samples[-1].offsetBytes | Should -BeGreaterThan $samples[0].offsetBytes
             $samples[-1].fileLengthBytes | Should -BeGreaterThan $samples[0].fileLengthBytes
 
             # Test 5: sendBytesPerSecond is not merely a copy of recordBytesPerSecond.
@@ -452,18 +384,16 @@ Describe 'PusherStats' -Tag 'Quick' {
             # runs and Test 8 observes a real terminal record, not an artifact of the
             # test harness killing the process before it could write one.
             Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'stopped'
-            $exitedOnItsOwn = $pusherHandle.Process.WaitForExit(20000)
-            $exitedOnItsOwn | Should -BeTrue -Because 'an explicit operator stop must drain and exit on its own so the finally block''s terminal stats publish actually runs'
+            Wait-ForPusher -Pusher $pusherHandle -What 'the pusher drains and exits after an explicit stop' -Condition { $pusherHandle.Process.HasExited }
 
             # Test 8: after a clean exit, the final stats.json carries pusherState = 'Stopped'.
             $finalStats = Read-PusherStats -StatsFilePath $statsPath
             $finalStats | Should -Not -BeNullOrEmpty
             $finalStats.pusherState | Should -Be 'Stopped'
         } finally {
-            Stop-TestPusherProcessIfRunning -PusherHandle $pusherHandle
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+            Stop-SrtListener -Process $listener
         }
     }
 
@@ -488,23 +418,19 @@ Describe 'PusherStats' -Tag 'Quick' {
         # retry-then-rethrow path and Publish-PusherStats' swallowing catch around it.
         New-Item -ItemType Directory -Path $statsPath -Force | Out-Null
 
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
-        $writer     = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 20
+        $listenPort = Get-FreeRelayPort
+        $writer     = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
         $listener   = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
 
         $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RelayPort $listenPort -StateFilePath $statePath
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 800
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
             # The pusher must still commit its OFFSET normally -- a stats write failure
             # is completely unrelated to the live-proven offset path (D-05's whole point).
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            $warningLogged = Wait-ForLogPatternInFiles -Paths @($pusherHandle.StdOutPath, $pusherHandle.StdErrPath) `
-                -Pattern 'Stats publish.*failed' -TimeoutMilliseconds 15000
-            $warningLogged | Should -BeTrue -Because 'Publish-PusherStats must log a Warning on a genuine write failure, not fail silently'
+            Wait-ForPusher -Pusher $pusherHandle -What 'the first committed offset' -Condition { Test-Path -LiteralPath $statePath }
+            Wait-ForPusherLog -Pusher $pusherHandle -Pattern 'Stats publish.*failed'
 
             # The stream itself must be completely unaffected: still alive, and still
             # actively advancing its OFFSET (the live-proven, unrelated commit path,
@@ -514,20 +440,14 @@ Describe 'PusherStats' -Tag 'Quick' {
             # therefore a noisier signal of "still actively processing" than necessary.
             $pusherHandle.Process.HasExited | Should -BeFalse -Because 'a stats write failure must never reach the hot path (D-05/T-05-11)'
             $offsetBeforeWait = (Restore-PusherOffset -StateFilePath $statePath).byteOffset
-            $offsetAdvanced = $false
-            $deadline = [DateTime]::UtcNow.AddSeconds(8)
-            while ([DateTime]::UtcNow -lt $deadline) {
-                Start-Sleep -Milliseconds 500
-                $offsetNow = (Restore-PusherOffset -StateFilePath $statePath).byteOffset
-                if ($offsetNow -gt $offsetBeforeWait) { $offsetAdvanced = $true; break }
+            Wait-ForPusher -Pusher $pusherHandle -What 'the offset keeps advancing through the stats write failures' -Condition {
+                (Restore-PusherOffset -StateFilePath $statePath).byteOffset -gt $offsetBeforeWait
             }
-            $offsetAdvanced | Should -BeTrue -Because 'the pusher must keep actively streaming (offset advancing) through a stats write failure, not merely stay alive'
             $pusherHandle.Process.HasExited | Should -BeFalse
         } finally {
-            Stop-TestPusherProcessIfRunning -PusherHandle $pusherHandle
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if (-not $listener.HasExited) { Stop-SrtListener -Process $listener }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+            Stop-SrtListener -Process $listener
         }
     }
 }
@@ -568,23 +488,18 @@ Describe 'PusherStats outage-survival: stats keep flowing through a mid-push SRT
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 60 -VideoSize '320x240' -FrameRate 25 | Out-Null
         New-Item -ItemType File -Path $recordingPath -Force | Out-Null
 
-        $outagePort = Get-Random -Minimum 20000 -Maximum 40000
-        $writer     = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 90
+        $outagePort = Get-FreeRelayPort
+        $writer     = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
         $listener1  = Start-SrtListener -Port $outagePort -OutputPath $receivedPath
 
         $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RelayPort $outagePort -StateFilePath $statePath
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 800
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForFileToExist -Path $statsPath -TimeoutMilliseconds 15000) | Should -BeTrue
-
-            # Sustained push before the outage, matching Invoke-FfmpegSrtFailureCapture's
-            # empirically-tuned window (02-01-SUMMARY.md ground truth) -- a shorter window
-            # kills the listener before ffmpeg's SRT caller has actually opened.
-            Start-Sleep -Milliseconds 6000
-            $pusherHandle.Process.HasExited | Should -BeFalse
+            # The outage must hit a connection that carries data, not one still being set up.
+            Wait-ForPusher -Pusher $pusherHandle -What 'the recording reaches the receiver' -Condition { (Get-FileLength $receivedPath) -gt 0 }
+            Wait-ForPusher -Pusher $pusherHandle -What 'the first stats' -Condition { Read-PusherStats -StatsFilePath $statsPath }
 
             $statsBeforeOutage = Read-PusherStats -StatsFilePath $statsPath
             $statsBeforeOutage | Should -Not -BeNullOrEmpty
@@ -594,9 +509,7 @@ Describe 'PusherStats outage-survival: stats keep flowing through a mid-push SRT
             # dial/submit now fails while the pusher process itself keeps running untouched.
             Stop-SrtListener -Process $listener1
 
-            $networkDeathDetected = Wait-ForLogPatternInFiles -Paths @($pusherHandle.StdOutPath, $pusherHandle.StdErrPath) `
-                -Pattern 'classified as NetworkDeath' -TimeoutMilliseconds 30000
-            $networkDeathDetected | Should -BeTrue
+            Wait-ForPusherLog -Pusher $pusherHandle -Pattern 'classified as NetworkDeath'
             $pusherHandle.Process.HasExited | Should -BeFalse -Because 'the pusher must never exit on a network outage (D-10)'
 
             # Poll stats.json across the outage/backoff window: updatedEpochSeconds must
@@ -605,11 +518,11 @@ Describe 'PusherStats outage-survival: stats keep flowing through a mid-push SRT
             # outageActive must flip true -- this is the regression gate for the
             # dashboard-blindness defect the top-of-loop/pre-backoff publish sites fix.
             $outageSamples = [System.Collections.Generic.List[object]]::new()
-            $deadline = [DateTime]::UtcNow.AddSeconds(15)
-            while ([DateTime]::UtcNow -lt $deadline) {
+            Wait-ForPusher -Pusher $pusherHandle -What 'fresh stats that show the outage and a deadline past the backoff sleep' -Condition {
                 $sample = Read-PusherStats -StatsFilePath $statsPath
                 if ($sample) { $outageSamples.Add($sample) }
-                Start-Sleep -Milliseconds 300
+                $outageSamples.Count -gt 1 -and $outageSamples[-1].updatedEpochSeconds -gt $outageSamples[0].updatedEpochSeconds -and
+                    ($outageSamples | Where-Object { $_.outageActive -and ($_.staleAfterEpochSeconds - $_.updatedEpochSeconds) -gt 3.0 })
             }
             $outageSamples.Count | Should -BeGreaterThan 1 -Because 'stats.json must keep being written during the outage/backoff window, not go stale'
 
@@ -625,10 +538,9 @@ Describe 'PusherStats outage-survival: stats keep flowing through a mid-push SRT
             $wideStalenessMargins = @($outageSamples | ForEach-Object { $_.staleAfterEpochSeconds - $_.updatedEpochSeconds } | Where-Object { $_ -gt 3.0 })
             $wideStalenessMargins.Count | Should -BeGreaterThan 0 -Because 'the outage-branch publish must widen staleAfterEpochSeconds past the coming backoff sleep (D-06), or the dashboard would misreport a mid-backoff pusher as lost contact'
         } finally {
-            Stop-TestPusherProcessIfRunning -PusherHandle $pusherHandle
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            if (-not $listener1.HasExited) { Stop-SrtListener -Process $listener1 }
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
+            Stop-SrtListener -Process $listener1
         }
     }
 }

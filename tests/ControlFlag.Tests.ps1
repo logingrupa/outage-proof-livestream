@@ -164,6 +164,83 @@ Describe 'ControlFlag' -Tag 'Quick' {
             Get-PusherDesiredState -ControlFilePath $script:ControlFilePath | Should -Be 'stopped'
         }
 
+        It 'stopped-now is a stop for both readers, and Get-PusherOperatorRequest tells it apart from stopped' {
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped-now'
+
+            Get-PusherDesiredState -ControlFilePath $script:ControlFilePath | Should -Be 'stopped'
+            Test-PusherExplicitStopRequested -ControlFilePath $script:ControlFilePath | Should -BeTrue
+            Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'stopped-now'
+        }
+
+        It 'Get-PusherOperatorRequest returns $null (no signal) for <Name>' -ForEach @(
+            @{ Name = 'a missing file'; Content = $null }
+            @{ Name = 'corrupt JSON'; Content = '{ this is not json' }
+            @{ Name = 'an unknown word'; Content = '{"desired":"banana"}' }
+            @{ Name = 'a list'; Content = '{"desired":["stopped-now","stopped"]}' }
+        ) {
+            if ($null -ne $Content) { [System.IO.File]::WriteAllText($script:ControlFilePath, $Content) }
+
+            Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeNullOrEmpty
+        }
+
+        Context 'Set-PusherDesiredStateIfUnchanged (whoever ends a phase must not overwrite the operator)' {
+
+            BeforeEach {
+                Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
+                $script:PhaseToken = (Read-PusherControlSnapshot -ControlFilePath $script:ControlFilePath).Token
+                $script:EndPhase = @{ ControlFilePath = $script:ControlFilePath; ExpectedToken = $script:PhaseToken; DesiredState = 'stopped' }
+            }
+
+            It 'changes the flag nobody has touched' {
+                Set-PusherDesiredStateIfUnchanged @script:EndPhase | Should -BeTrue
+                Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'stopped'
+            }
+
+            It 'leaves a newer Start alone, although it says the same as before' {
+                Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
+
+                Set-PusherDesiredStateIfUnchanged @script:EndPhase | Should -BeFalse
+                Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'streaming'
+            }
+
+            It 'works without a control file, and not once one appears' {
+                $newPath = Join-Path $script:ControlTestRoot 'new/control.json'
+                Set-PusherDesiredStateIfUnchanged -ControlFilePath $newPath -ExpectedToken '' -DesiredState 'stopped' | Should -BeTrue
+                Set-PusherDesiredStateIfUnchanged -ControlFilePath $newPath -ExpectedToken '' -DesiredState 'streaming' | Should -BeFalse
+            }
+
+            It 'lets exactly one of several programs with the same token win' {
+                $results = 1..8 | ForEach-Object -Parallel {
+                    Import-Module $using:script:ControlFlagModulePath
+                    $endPhase = $using:script:EndPhase
+                    Set-PusherDesiredStateIfUnchanged @endPhase
+                } -ThrottleLimit 8
+
+                @($results | Where-Object { $_ }).Count | Should -Be 1
+            }
+        }
+
+        It 'Request-PusherFinish: a Finish of a running service needs a pusher even if none is alive; stopping an idle one does not' {
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'
+            Request-PusherFinish -ControlFilePath $script:ControlFilePath
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeFalse
+
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
+            Request-PusherFinish -ControlFilePath $script:ControlFilePath
+            Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'stopped'
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeTrue
+        }
+
+        It 'Test-PusherLaunchWanted: a stopped flag needs a pusher only while a confirmed Finish is unfinished' {
+            Import-Module (Join-Path $PSScriptRoot '../lib/DeliveryMarkers.psm1')
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeFalse
+
+            Set-DeliveryMarker -StateDirectory $script:ControlTestRoot -Kind FinishPending
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeTrue
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'tcp' | Should -BeFalse
+        }
+
         It 'overwrites a previous value rather than appending a second one' {
             Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
             Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'

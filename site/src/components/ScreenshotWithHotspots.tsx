@@ -20,8 +20,8 @@ export default function ScreenshotWithHotspots({ shot, sizes, priority = false }
     <ScreenshotFrame>
       <div className="relative">
         <img
-          src={image.large}
-          srcSet={`${image.small} 420w, ${image.large} 840w`}
+          src={image.small}
+          srcSet={`${image.small} 840w, ${image.large} 1680w`}
           sizes={sizes}
           width={image.width}
           height={image.height}

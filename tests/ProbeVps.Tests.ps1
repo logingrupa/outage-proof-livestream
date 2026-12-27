@@ -1,5 +1,8 @@
 BeforeAll {
     $script:VpsProbeModulePath = Join-Path $PSScriptRoot '../probes/vps.psm1'
+    # 261101-yrc D-03: Invoke-SshCommand moved verbatim to this shared module, which
+    # vps.psm1 imports -- source-text checks about HOW ssh.exe is spawned read it here.
+    $script:SshCommandModulePath = Join-Path $PSScriptRoot '../lib/SshCommand.psm1'
 }
 
 Describe 'probes/vps.psm1 contract (D-01/D-02/D-07, MON-01)' -Tag 'Quick' {
@@ -354,8 +357,14 @@ Describe 'Test-SmoothRelayHealth SSH argument construction (T-06-02/T-15-02-01, 
     It 'never builds the ssh command line via string concatenation or Invoke-Expression, and never uses Start-Process for ssh.exe (grep-enforced -- CR-02: Start-Process -ArgumentList silently space-joins with no quoting)' {
         $moduleSource = Get-Content -LiteralPath $script:VpsProbeModulePath -Raw
         $moduleSource | Should -Not -Match 'Invoke-Expression'
-        $moduleSource | Should -Match '\$startInfo\.ArgumentList\.Add'
         $moduleSource | Should -Not -Match "Start-Process -FilePath 'ssh\.exe'"
+        # 261101-yrc D-03: the ProcessStartInfo.ArgumentList build now lives in the shared
+        # seam the probe imports, never re-implemented here.
+        $moduleSource | Should -Match "Import-Module \(Join-Path \`$PSScriptRoot '\.\./lib/SshCommand\.psm1'\)"
+        $sshCommandSource = Get-Content -LiteralPath $script:SshCommandModulePath -Raw
+        $sshCommandSource | Should -Match '\$startInfo\.ArgumentList\.Add'
+        $sshCommandSource | Should -Not -Match 'Invoke-Expression'
+        $sshCommandSource | Should -Not -Match "Start-Process -FilePath 'ssh\.exe'"
     }
 }
 
@@ -550,6 +559,103 @@ Describe 'Test-SmoothRelayHealth short-output retry (260809-oc4: a truncated sys
     }
 }
 
+Describe 'Test-SmoothRelayHealth empty reply with a non-zero ssh exit code (261206-kkm D-01: the probe names the real ssh failure)' -Tag 'Quick' {
+
+    BeforeAll {
+        $script:emptyReplyExpectedDetail = 'ssh exited 255 with no reply -- host unreachable, connection refused or key rejected; check the PROBE_VPS_SSH_* settings'
+    }
+
+    BeforeEach {
+        Remove-Module vps -ErrorAction SilentlyContinue
+        Import-Module $script:VpsProbeModulePath -Force
+    }
+
+    AfterEach {
+        Remove-Module vps -ErrorAction SilentlyContinue
+    }
+
+    It 'exit 255 with no output lines on both attempts -> every check unknown, Detail names the exit code, exactly one retry (2 calls)' {
+        Mock Invoke-SshCommand -ModuleName vps -MockWith {
+            [pscustomobject]@{ TimedOut = $false; OutputLines = @(); Detail = $null; ExitCode = 255 }
+        }
+
+        $result = InModuleScope vps {
+            Test-SmoothRelayHealth -SshHost 'vps.example.com' -SshUser 'church' -SshKeyPath 'C:\keys\id_ed25519' -SshPort 22 -RelayPort 8890
+        }
+
+        $result.Detail | Should -Be $script:emptyReplyExpectedDetail
+        $result.UnitStates | ForEach-Object { $_.State | Should -BeNullOrEmpty }
+        $result.PortState | Should -BeNullOrEmpty
+        Should -Invoke Invoke-SshCommand -ModuleName vps -Times 2 -Exactly
+    }
+
+    It 'exit 255 with no output on the first attempt, then a clean tcp-path reply -> the retry recovers every check' {
+        $script:emptyReplyRetryCallCount = 0
+        Mock Invoke-SshCommand -ModuleName vps -MockWith {
+            $script:emptyReplyRetryCallCount++
+            if ($script:emptyReplyRetryCallCount -eq 1) {
+                return [pscustomobject]@{ TimedOut = $false; OutputLines = @(); Detail = $null; ExitCode = 255 }
+            }
+            return [pscustomobject]@{
+                TimedOut    = $false
+                OutputLines = @('active', 'active', 'active', '---', 'ESTAB  0      0          127.0.0.1:8890    127.0.0.1:54321')
+                Detail      = $null
+                ExitCode    = 0
+            }
+        }
+
+        $result = InModuleScope vps {
+            Test-SmoothRelayHealth -SshHost 'vps.example.com' -SshUser 'church' -SshKeyPath 'C:\keys\id_ed25519' -SshPort 22 -RelayPort 8890
+        }
+
+        $result.UnitStates[0].State | Should -Be 'active'
+        $result.UnitStates[1].State | Should -Be 'active'
+        $result.UnitStates[2].State | Should -Be 'active'
+        $result.PortState | Should -Be 'in use'
+        $result.Detail | Should -BeNullOrEmpty
+        Should -Invoke Invoke-SshCommand -ModuleName vps -Times 2 -Exactly
+    }
+
+    It 'exit 1 with a full aligned reply (the reader-health file is absent so the last command exits 1) parses exactly as before and never retries' {
+        Mock Invoke-SshCommand -ModuleName vps -MockWith {
+            [pscustomobject]@{
+                TimedOut    = $false
+                OutputLines = @(
+                    'active', 'active', 'active', '---',
+                    'ESTAB  0      0          127.0.0.1:8890    127.0.0.1:54321', '---',
+                    'lv bytes_sent:336846364 lastsnd:8 ', 'ru bytes_sent:338086939 lastsnd:20 ', '---'
+                )
+                Detail      = $null
+                ExitCode    = 1
+            }
+        }
+
+        $result = InModuleScope vps {
+            Test-SmoothRelayHealth -SshHost 'vps.example.com' -SshUser 'church' -SshKeyPath 'C:\keys\id_ed25519' -SshPort 22 -RelayPort 8890
+        }
+
+        $result.UnitStates[0].State | Should -Be 'active'
+        $result.UnitStates[1].State | Should -Be 'active'
+        $result.UnitStates[2].State | Should -Be 'active'
+        $result.PortState | Should -Be 'in use'
+        $result.Detail | Should -Not -Match 'ssh exited'
+        Should -Invoke Invoke-SshCommand -ModuleName vps -Times 1 -Exactly
+    }
+
+    It 'a result with NO ExitCode property and no output keeps the missing-separator Detail (StrictMode-safe read), retried once (2 calls)' {
+        Mock Invoke-SshCommand -ModuleName vps -MockWith {
+            [pscustomobject]@{ TimedOut = $false; OutputLines = @(); Detail = $null }
+        }
+
+        $result = InModuleScope vps {
+            Test-SmoothRelayHealth -SshHost 'vps.example.com' -SshUser 'church' -SshKeyPath 'C:\keys\id_ed25519' -SshPort 22 -RelayPort 8890
+        }
+
+        $result.Detail | Should -Match "missing the '---' section separator"
+        Should -Invoke Invoke-SshCommand -ModuleName vps -Times 2 -Exactly
+    }
+}
+
 Describe 'Runtime unit-name/metric-label constants and windowless ssh.exe (260809-oc4)' -Tag 'Quick' {
 
     BeforeEach {
@@ -593,11 +699,37 @@ Describe 'Runtime unit-name/metric-label constants and windowless ssh.exe (26080
     }
 
     It 'Invoke-SshCommand sets CreateNoWindow = $true in LIVE (non-comment) code, so an unattended poll never flashes a console window (comment-filtered source check -- a commented-out assignment must not pass)' {
-        $moduleSourceLines = Get-Content -LiteralPath $script:VpsProbeModulePath
+        # 261101-yrc D-03: Invoke-SshCommand lives in lib/SshCommand.psm1 now (the probe
+        # imports it), so the windowless guarantee is checked where the code actually is.
+        $moduleSourceLines = Get-Content -LiteralPath $script:SshCommandModulePath
         $liveSourceLines = $moduleSourceLines | Where-Object { $_ -notmatch '^\s*#' }
         $liveSourceText = $liveSourceLines -join "`n"
 
         $liveSourceText | Should -Match '\$startInfo\.CreateNoWindow\s*=\s*\$true'
+    }
+
+    It 'the probe''s Invoke-SshCommand IS the shared lib/SshCommand.psm1 function, not a local copy (261101-yrc D-03)' {
+        $resolvedCommand = InModuleScope vps { Get-Command Invoke-SshCommand }
+        $resolvedCommand.ModuleName | Should -Be 'SshCommand'
+    }
+
+    It 'the probe''s unit list is the shared lib/SmoothRelayUnits.psm1 list (261101-yrc D-02: one source of truth with the dashboard reconnect buttons)' {
+        $probeUnitNames = InModuleScope vps { $script:SmoothRelayUnitNames }
+        $sharedUnitNames = InModuleScope vps { Get-SmoothRelayUnitNames }
+
+        $probeUnitNames | Should -Be $sharedUnitNames
+        $probeUnitNames | Should -Be @('smooth-ingest-tcp.service', 'smooth-youtube@lv.service', 'smooth-youtube@ru.service')
+    }
+
+    It 'Get-VpsEgressChannelIds still derives lv then ru (now via the shared channel list, 261101-yrc D-02)' {
+        $channelIds = InModuleScope vps { Get-VpsEgressChannelIds }
+        $channelIds | Should -Be @('lv', 'ru')
+    }
+
+    It 'the probe stays READ-ONLY: its source never issues a mutating systemctl verb (the restart action lives in lib/YoutubeReconnect.psm1, 261101-yrc)' {
+        $moduleSource = Get-Content -LiteralPath $script:VpsProbeModulePath -Raw
+        $moduleSource | Should -Not -Match 'systemctl\s+(restart|stop|start|enable|disable|kill|reload)'
+        $moduleSource | Should -Not -Match 'Import-Module[^\r\n]*YoutubeReconnect'
     }
 }
 

@@ -8,7 +8,7 @@
 # decision here biases toward re-send over skip (D-05).
 #
 # Exports: Save-PusherOffset, Restore-PusherOffset, Resolve-ResumeOffset,
-#          Test-ResumeStateSameSession, Get-ResumeSafetyMarginBytes
+#          Test-ResumeStateSameSession, Get-ResumeSafetyMarginBytes, Get-ResumeSeekPosition
 
 Set-StrictMode -Version Latest
 
@@ -285,4 +285,27 @@ function Get-ResumeSafetyMarginBytes {
     return [long] $clampedMargin
 }
 
-Export-ModuleMember -Function Save-PusherOffset, Restore-PusherOffset, Resolve-ResumeOffset, Test-ResumeStateSameSession, Get-ResumeSafetyMarginBytes
+function Get-ResumeSeekPosition {
+    <#
+    .SYNOPSIS
+    Pure: the 188-aligned file position to resume sending from. Rewinds MarginBytes behind
+    AcceptedPosition, but never before EarliestPosition.
+
+    EarliestPosition is where the failed ffmpeg process started reading (0 when the pusher
+    itself starts). A connection that dies before sending one full margin has proven no
+    delivery, so its replacement restarts from the same position. Repeated refused
+    connections therefore neither skip bytes nor drift further back.
+    #>
+    [CmdletBinding()]
+    [OutputType([long])]
+    param(
+        [Parameter(Mandatory)] [long] $AcceptedPosition,
+        [Parameter(Mandatory)] [long] $MarginBytes,
+        [Parameter(Mandatory)] [long] $EarliestPosition
+    )
+
+    $seekPosition = [Math]::Max($EarliestPosition, $AcceptedPosition - $MarginBytes)
+    return $seekPosition - ($seekPosition % $script:TransportStreamPacketSizeBytes)
+}
+
+Export-ModuleMember -Function Save-PusherOffset, Restore-PusherOffset, Resolve-ResumeOffset, Test-ResumeStateSameSession, Get-ResumeSafetyMarginBytes, Get-ResumeSeekPosition

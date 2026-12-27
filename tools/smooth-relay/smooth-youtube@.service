@@ -1,0 +1,45 @@
+[Unit]
+# Stage 2 (per-channel YouTube reader) of the two-stage buffered VPS relay
+# (Phase 11, READ-05). Template unit -- one instance per channel
+# in YOUTUBE_CHANNELS (smooth-youtube@<name>.service), %i is the channel
+# name and is passed straight through to the wrapper (D-01). Reads the
+# segment files smooth-ingest-tcp.service (Stage 1) writes and pushes
+# it to that channel's YouTube RTMPS endpoint at realtime pace.
+#
+# Deliberately NOT BindsTo=/Requires=/PartOf= smooth-ingest-tcp.service (D-05):
+# a transient ingest restart
+# must never stop a reader mid-drain of a still-valid session file, and one
+# channel's own crash/restart must never touch ingest or the sibling channel
+# (READ-05). Ordering only (After=), never a lifecycle coupling.
+Description=YouTube reader -- channel %i (Stage 2 of the buffered VPS relay)
+After=network-online.target smooth-ingest-tcp.service
+Wants=network-online.target
+# Rate-limit disabled (D-08) so no restart pattern -- including a YouTube-side
+# reject/backoff storm -- can ever leave this instance permanently `failed`.
+# MUST live in [Unit], not [Service] (Pitfall 3, carried from
+# smooth-ingest.service's own convention): placing it under [Service] silently
+# fails to disable systemd's default 5-crashes/10s limit.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# YT_RTMPS_URL_<NAME> + reader tuning vars (D-02/D-04) -- shared file, same
+# convention as smooth-ingest.service.
+EnvironmentFile=/etc/smooth-relay/env
+Environment=CHANNEL=%i
+# Wrapper (not bare ffmpeg), mirroring smooth-ingest.service's own
+# wrapper-not-bare-ffmpeg reasoning: this instance needs to resolve the
+# per-channel RTMPS URL and pipe the frozen Phase 10 reader into ffmpeg
+# before ffmpeg itself ever starts (D-06).
+ExecStart=/opt/smooth-relay/smooth-youtube-reader.sh %i
+Restart=always
+# __RESTART_SEC__ is a deploy-time substitution placeholder, NOT an
+# unexpanded ${YT_READER_RESTART_SEC} literal -- systemd does not expand
+# EnvironmentFile= vars into directive VALUES like RestartSec= (only
+# ExecStart=/Environment= participate in that substitution model, per
+# 11-RESEARCH.md's own template-unit note). The installer substitutes
+# this token from YT_READER_RESTART_SEC at install time (D-08).
+RestartSec=__RESTART_SEC__
+
+[Install]
+WantedBy=multi-user.target

@@ -350,3 +350,26 @@ Describe 'Tailer against a live synthetic writer' -Tag 'Integration' {
         }
     }
 }
+
+Describe 'Read-AvailableBytes' -Tag 'Quick' {
+
+    BeforeAll { Import-Module (Join-Path $PSScriptRoot '../lib/Tailer.psm1') -Force }
+
+    It 'reads any byte range, returns the short tail, and sees bytes appended later' {
+        $path = Join-Path $TestDrive 'available.ts'
+        [System.IO.File]::WriteAllBytes($path, [byte[]] (1..10))
+        $fileStream = Open-TailerFileStream -FilePath $path
+        try {
+            (Read-AvailableBytes -FileStream $fileStream -Position 3 -MaximumBytes 4) -join ',' | Should -Be '4,5,6,7'
+            (Read-AvailableBytes -FileStream $fileStream -Position 7 -MaximumBytes 100) -join ',' | Should -Be '8,9,10'
+            (Read-AvailableBytes -FileStream $fileStream -Position 10 -MaximumBytes 100).Length | Should -Be 0
+
+            $writer = [System.IO.File]::Open($path, 'Append', 'Write', 'ReadWrite')
+            $writer.WriteByte(11)
+            $writer.Dispose()
+            (Read-AvailableBytes -FileStream $fileStream -Position 10 -MaximumBytes 100) -join ',' | Should -Be '11'
+        } finally {
+            Close-Tailer -FileStream $fileStream
+        }
+    }
+}

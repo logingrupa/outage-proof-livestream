@@ -12,7 +12,7 @@ export interface DashboardHotspot {
 // One captured dashboard state. `id` selects the imported image pair in the
 // gallery component; copy never holds asset paths.
 export interface DashboardShot {
-  id: 'catchingUp' | 'streaming' | 'finished'
+  id: 'catchingUp' | 'streaming' | 'internetDown' | 'finished'
   title: string
   blurb: string
   imageAlt: string

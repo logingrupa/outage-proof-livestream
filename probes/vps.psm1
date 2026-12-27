@@ -53,8 +53,11 @@
 #    spawns ssh.exe with CreateNoWindow=$true so an unattended poll never flashes a console
 #    window at the operator, and reads its full stdout via ReadToEndAsync (never the earlier
 #    Register-ObjectEvent design, which lost the tail line under a real async-drain race --
-#    see Invoke-SshCommand's own header). Invoke-Probe reaches this leg only through the
-#    60-second-throttled Get-ThrottledSmoothRelayUnitStates seam (Task 2), never a per-poll
+#    see Invoke-SshCommand's own header, in lib/SshCommand.psm1 since 261101-yrc: it moved
+#    there verbatim so the dashboard's per-channel reader restart shares the same seam; that
+#    mutating action lives in lib/, never in this read-only probe). Invoke-Probe reaches
+#    this leg only through the 60-second-throttled Get-ThrottledSmoothRelayUnitStates
+#    seam (Task 2), never a per-poll
 #    SSH round trip -- which ALSO means, since 260809-oc4, the tcp path's Port state now
 #    refreshes at the SAME 60-second cadence as unit health, not every poll: a real down
 #    event on the tcp path can take up to 60s to surface, a deliberate tradeoff against the
@@ -72,6 +75,14 @@ Set-StrictMode -Version Latest
 # means a cache age and the probe's own staleness math can never drift onto two
 # independent clock origins. Never re-implement the Stopwatch math locally.
 Import-Module (Join-Path $PSScriptRoot '../lib/Clock.psm1')
+
+# 261101-yrc D-02/D-03: the unit-name list and the ssh.exe process seam moved to lib/ so
+# the dashboard's per-channel YouTube reader restart shares them instead of copying them.
+# Both modules import nothing and have no import side effects (Clock.psm1 precedent), so
+# they are equally safe inside the probe host's throwaway child runspace. Nothing in
+# either one changes what this probe sends to the VPS.
+Import-Module (Join-Path $PSScriptRoot '../lib/SmoothRelayUnits.psm1')
+Import-Module (Join-Path $PSScriptRoot '../lib/SshCommand.psm1')
 
 $script:ProbeName = 'vps-relay'
 $script:ProbeTitle = 'VPS Relay'
@@ -101,11 +112,10 @@ $script:MinimumHandshakeResponseBytes = 48
 # (`smooth-youtube-lv.service` / `smooth-youtube-ru.service`), which systemd never
 # actually instantiates -- that spelling left the dashboard's YouTube LV/RU rows
 # permanently reporting unknown/inactive.
-$script:SmoothRelayUnitNames = @(
-    'smooth-ingest-tcp.service',
-    'smooth-youtube@lv.service',
-    'smooth-youtube@ru.service'
-)
+# 261101-yrc D-02: the literals themselves now live in lib/SmoothRelayUnits.psm1 (the one
+# list the dashboard's reconnect buttons also read); this module-scope copy keeps every
+# line below that reads $script:SmoothRelayUnitNames exactly as it was.
+$script:SmoothRelayUnitNames = Get-SmoothRelayUnitNames
 # Maps each hardcoded unit name to its operator-facing metric label (D-07/UI-SPEC "VPS
 # Health Pill" 5 fixed check rows) -- the dashboard consumes exactly these three labels
 # plus Tunnel/Port (added in Task 2/3).
@@ -412,135 +422,17 @@ function Test-LocalTunnelProcessAlive {
     }
 }
 
-function Invoke-SshCommand {
-    <#
-    .SYNOPSIS
-    Private (never exported) process-invocation seam (CR-02): spawns ssh.exe as a plain
-    external process via [System.Diagnostics.Process] + ProcessStartInfo.ArgumentList --
-    a real Collection<string>, each element preserved byte-for-byte with no shell-style
-    re-joining -- NEVER Start-Process's -ArgumentList, which silently flattens an array
-    into one space-joined string with no quoting (a long-standing, documented PowerShell
-    behavior: https://github.com/PowerShell/PowerShell/issues/5576), mirroring
-    lib/FfmpegProcess.psm1's Start-FfmpegProcess argument-construction discipline exactly.
-    The caller (Test-SmoothRelayHealth) is REQUIRED to place a '--' end-of-options
-    separator before any positional/attacker-influenceable argument -- this function does
-    not add one itself, since it has no opinion on which elements are positional.
-
-    Stdout drain (260809-oc4, replacing an earlier BeginOutputReadLine + Register-
-    ObjectEvent design): StandardOutput.ReadToEndAsync() is started immediately after
-    Start(), BEFORE the timed WaitForExit(HardTimeoutMilliseconds) below -- a real
-    Task[string] driven entirely by .NET's own I/O completion, reading until the child's
-    stdout pipe reaches EOF (i.e. the child has exited and its stdout handle is closed).
-    This is deliberately NOT a blocking ReadToEnd() call made BEFORE the timed wait (that
-    would defeat the hard-timeout kill below, since it has no bound of its own) -- it is
-    an ASYNC read raced against the SAME outer timeout via the Task's own bounded .Wait()
-    after the process has already exited. This replaced the original
-    BeginOutputReadLine()/Register-ObjectEvent(OutputDataReceived) design (still the
-    right idiom for a LIVE stderr tail buffer read continuously while a long-running
-    process is alive, e.g. lib/FfmpegProcess.psm1's stderr tail) because a live 2026-08-09
-    post-bounce finding proved TWO independent races stack on top of each other for a
-    short-lived, read-once-after-exit command like this one: (1) the documented .NET
-    contract that a timed WaitForExit(ms) returning true does NOT guarantee the redirected
-    -output events have finished delivering (Microsoft requires a follow-up parameterless
-    WaitForExit() to force that drain) and (2) PowerShell's OWN Register-ObjectEvent
-    subscription mechanism queues the .NET event onto the engine's separate PSEventManager
-    queue, which is drained on its own schedule -- a SECOND, PowerShell-specific source of
-    lag the .NET-level fix alone does not close. ReadToEndAsync() sidesteps both: there is
-    no incremental per-line event delivery to race at all, only one Task whose completion
-    IS "the entire stream has been read", confirmed empirically deterministic (this
-    function's own async-drain test in tests/ProbeVps.Tests.ps1 flaked ~1-in-20 with the
-    Register-ObjectEvent design even after the WaitForExit()-after-WaitForExit(ms) fix,
-    and is 20-for-20 with this design).
-
-    ConnectTimeout (an -o option the caller supplies inside ArgumentList) bounds the
-    TCP-connect phase only (Pitfall 2 -- a documented Win32-OpenSSH quirk means it is not
-    a guaranteed hard ceiling on the whole invocation), so the OUTER
-    WaitForExit(HardTimeoutMilliseconds) + Kill($true) here is the real safety net,
-    mirroring lib/FfmpegProcess.psm1's Stop-FfmpegProcess TOCTOU-safe try/catch-every-call
-    idiom -- the child can also finish or fault in the brief window between the check and
-    the kill.
-
-    ExecutableFileName defaults to 'ssh.exe' for every real caller -- it exists as a
-    parameter (260809-oc4) purely as a test seam, so tests/ProbeVps.Tests.ps1 can point a
-    REAL [System.Diagnostics.Process] at pwsh.exe (a short stub script printing N lines)
-    to exercise the actual stdout-drain behavior below with a real process, rather than
-    only ever mocking this function.
-
-    .OUTPUTS
-    PSCustomObject: TimedOut (bool), OutputLines (string[], trimmed non-blank stdout
-    lines), Detail (string or $null -- non-null only when the process itself failed to
-    start/run, distinct from a clean timeout or a clean exit with unexpected output).
-    #>
-    [CmdletBinding()]
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory)] [string[]] $ArgumentList,
-        [Parameter(Mandatory)] [int] $HardTimeoutMilliseconds,
-        [string] $ExecutableFileName = 'ssh.exe'
-    )
-
-    $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
-    $startInfo.FileName = $ExecutableFileName
-    foreach ($argumentValue in $ArgumentList) { $startInfo.ArgumentList.Add($argumentValue) }
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.UseShellExecute = $false
-    # The supervisor runs headless (a Scheduled Task, no interactive desktop session an
-    # operator is expected to watch) -- a per-poll console window would steal operator
-    # focus mid-service every time this leg fires (found live, 2026-08-09).
-    $startInfo.CreateNoWindow = $true
-
-    $sshProcess = [System.Diagnostics.Process]::new()
-    $sshProcess.StartInfo = $startInfo
-
-    try {
-        $sshProcess.Start() | Out-Null
-
-        # Started BEFORE the timed wait below -- see .SYNOPSIS. This Task completes once
-        # the child's stdout reaches EOF; it is not bounded here, only raced via the
-        # bounded .Wait() call below, AFTER the process itself has already been confirmed
-        # exited (or killed) by the outer hard timeout.
-        $outputReadTask = $sshProcess.StandardOutput.ReadToEndAsync()
-
-        $exitedInTime = $false
-        try { $exitedInTime = $sshProcess.WaitForExit($HardTimeoutMilliseconds) } catch { }
-
-        if (-not $exitedInTime) {
-            try { $sshProcess.Kill($true) } catch { }
-            return [pscustomobject]@{ TimedOut = $true; OutputLines = @(); Detail = $null }
-        }
-
-        # The process has exited, so its stdout handle is closed and $outputReadTask
-        # should already be complete or complete within microseconds -- this bounded
-        # .Wait() is defensive (never block the probe forever on a read task that, for
-        # some unforeseen reason, never completes), not an expected-to-actually-wait
-        # step. A task that fails to complete in time degrades to zero captured lines
-        # (the existing line-count-mismatch retry path already treats that safely),
-        # never a thrown exception out of this function.
-        $rawOutput = ''
-        try {
-            if ($outputReadTask.Wait($HardTimeoutMilliseconds)) {
-                $rawOutput = $outputReadTask.Result
-            }
-        } catch { }
-
-        $outputLines = @(($rawOutput -split "`r?`n") | Where-Object { $null -ne $_ -and $_.Trim().Length -gt 0 })
-        return [pscustomobject]@{ TimedOut = $false; OutputLines = $outputLines; Detail = $null }
-    } catch {
-        return [pscustomobject]@{ TimedOut = $false; OutputLines = @(); Detail = "ssh probe failed to start: $($_.Exception.Message)" }
-    } finally {
-        $sshProcess.Dispose()
-    }
-}
-
 function Get-VpsEgressChannelIds {
     <#
     .SYNOPSIS
-    Private (never exported), 260830-ffp/D-02: derives the ordered egress channel ids
-    from $script:SmoothRelayUnitNames by matching the systemd template-instance pattern
+    Private (never exported), 260830-ffp/D-02: the ordered egress channel ids, derived
+    from the unit list by matching the systemd template-instance pattern
     ^smooth-youtube@(?<channel>[a-z]+)\.service$ -- NEVER a second hardcoded list, never
     anything .env-sourced. The unit list stays the single source of truth for which
     egress channels exist: a future rename or addition there is the only edit needed to
-    change the egress rows too.
+    change the egress rows too. Since 261101-yrc (D-02) that derivation lives in
+    lib/SmoothRelayUnits.psm1's Get-SmoothRelayYoutubeChannels, the same list the
+    dashboard's reconnect buttons use; this wrapper only keeps the ids.
 
     .OUTPUTS
     string[] -- ordered lowercase channel ids (e.g. 'lv', 'ru'), in
@@ -551,10 +443,8 @@ function Get-VpsEgressChannelIds {
     param()
 
     $channelIds = [System.Collections.Generic.List[string]]::new()
-    foreach ($unitName in $script:SmoothRelayUnitNames) {
-        if ($unitName -match '^smooth-youtube@(?<channel>[a-z]+)\.service$') {
-            $channelIds.Add($Matches['channel'])
-        }
+    foreach ($youtubeChannel in (Get-SmoothRelayYoutubeChannels)) {
+        $channelIds.Add($youtubeChannel.ChannelId)
     }
     return , $channelIds.ToArray()
 }
@@ -779,11 +669,22 @@ function Invoke-SmoothRelayStatusCheck {
     separator is expected, and the whole reply must equal UnitNames.Count. EgressStates
     is always $null on this path.
 
-    ShouldRetry is $true on EXACTLY the alignment-failure branches above -- the process-
-    start-failure branch and the TimedOut branch both fail fast with ShouldRetry=$false:
-    neither has anything a same-arguments retry could recover (a process that could not
-    start will not start on a second attempt either, and a hard timeout already waited the
-    full budget).
+    261206-kkm (D-01): an EMPTY reply (zero output lines) from an ssh that exited non-zero
+    is named for what it is -- Detail "ssh exited <code> with no reply -- ..." -- instead of
+    the missing-separator text, which sent the operator looking for a parsing bug when the
+    host was simply unreachable, refusing the connection or rejecting the key. The exit code
+    is read StrictMode-safely through PSObject.Properties because a result without an
+    ExitCode property must behave exactly as before. A reply that carries ANY output parses
+    as before for every exit code: the remote command is ';'-chained, so the exit code is
+    the LAST section's, and a healthy reply always carries the unit lines.
+
+    ShouldRetry is $true on EXACTLY the alignment-failure branches above plus the
+    empty-reply non-zero-exit branch (261206-kkm: a transient connect reset is the one cause
+    a same-arguments retry can recover, and the retry's own Detail is what surfaces) -- the
+    process-start-failure branch and the TimedOut branch both fail fast with
+    ShouldRetry=$false: neither has anything a same-arguments retry could recover (a process
+    that could not start will not start on a second attempt either, and a hard timeout
+    already waited the full budget).
 
     .OUTPUTS
     PSCustomObject: UnitStates (ordered array of {UnitName; State}), PortState
@@ -820,6 +721,19 @@ function Invoke-SmoothRelayStatusCheck {
     }
 
     $outputLines = $sshResult.OutputLines
+
+    $exitCodeProperty = $sshResult.PSObject.Properties['ExitCode']
+    $hasNonZeroExitCode = $null -ne $exitCodeProperty -and $null -ne $exitCodeProperty.Value -and $exitCodeProperty.Value -ne 0
+    if ($outputLines.Count -eq 0 -and $hasNonZeroExitCode) {
+        return [pscustomobject]@{
+            UnitStates   = $unitStates.ToArray()
+            PortState    = $null
+            EgressStates = $null
+            ReaderHealth = $null
+            Detail       = "ssh exited $($exitCodeProperty.Value) with no reply -- host unreachable, connection refused or key rejected; check the PROBE_VPS_SSH_* settings"
+            ShouldRetry  = $true
+        }
+    }
 
     if (-not $ExpectPortSection) {
         if ($outputLines.Count -ne $UnitNames.Count) {
@@ -1613,7 +1527,7 @@ function Invoke-Probe {
     # convention): a Config object that omits RelayProtocol entirely (e.g. a partial
     # fixture) means "schema default", i.e. the srt path, never a hard failure.
     $relayProtocolProperty = $Config.PSObject.Properties['RelayProtocol']
-    $isTcpPath = ($null -ne $relayProtocolProperty) -and ($relayProtocolProperty.Value -eq 'tcp')
+    $isTcpPath = ($null -ne $relayProtocolProperty) -and ($relayProtocolProperty.Value -in 'tcp', 'confirmed')
     if ($isTcpPath) {
         # 260809-oc4: NO active-connect leg on the tcp path anymore -- Port is read
         # passively below, piggybacked on the SSH leg. See the module header.

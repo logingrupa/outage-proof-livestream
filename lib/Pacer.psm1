@@ -46,7 +46,7 @@
 # non-decaying divisor: adopted only from a tick where the file genuinely grew
 # AND the observed rate was itself meaningfully positive (D-01/D-05).
 #
-# Exports: Get-PacingDecision, Get-SecondsBehindLive, Update-GrowthRateWindow, Get-CatchUpSendCeiling, Update-LiveTunableDialValues, Get-LastKnownGoodRecordRate
+# Exports: Get-PacingDecision, Get-SecondsBehindLive, Update-GrowthRateWindow, Get-CatchUpSendCeiling, Get-NextPacedSendTime, Update-LiveTunableDialValues, Get-LastKnownGoodRecordRate
 
 Set-StrictMode -Version Latest
 
@@ -136,6 +136,76 @@ function Get-CatchUpSendCeiling {
     return $CatchUpMultiplier * $ObservedBytesPerSecond
 }
 
+function Get-NextPacedSendTime {
+    <#
+    .SYNOPSIS
+    Pure: when the chunk after this one may be sent. The schedule is absolute, so time spent
+    sending counts against the ceiling. A schedule more than one second behind restarts at
+    now, so an outage never turns into a burst.
+    #>
+    [CmdletBinding()]
+    [OutputType([double])]
+    param(
+        [Parameter(Mandatory)] [double] $ScheduledEpochSeconds,
+        [Parameter(Mandatory)] [double] $NowEpochSeconds,
+        [Parameter(Mandatory)] [long] $ChunkSizeBytes,
+        [Parameter(Mandatory)] [double] $CeilingBytesPerSecond
+    )
+
+    $isScheduleStale = $ScheduledEpochSeconds -lt ($NowEpochSeconds - 1.0)
+    $sendEpochSeconds = if ($isScheduleStale) { $NowEpochSeconds } else { $ScheduledEpochSeconds }
+    return $sendEpochSeconds + ($ChunkSizeBytes / $CeilingBytesPerSecond)
+}
+
+function Get-NextSmoothedRate {
+    <#
+    .SYNOPSIS
+    One step of the smoothed rate: a single-pole IIR filter (EWMA) over the rate between two
+    consecutive polls.
+
+    The average starts at the first growth, and until it is SmoothingSeconds old it is the
+    plain mean since that start. A recorder writes in bursts, so one poll interval says
+    little: seeded with an interval without growth the 30 s average climbed from zero, the
+    pusher believed it was minutes behind, and it capped its own send rate below the
+    recording's rate for the first half minute of a recording.
+
+    .OUTPUTS
+    Hashtable: BytesPerSecond, StartEpochSeconds ($null until the first growth).
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)] [hashtable] $PreviousSample,
+        [Parameter(Mandatory)] [hashtable] $NewestSample,
+        [Parameter(Mandatory)] [double] $PriorBytesPerSecond,
+        [Nullable[double]] $StartEpochSeconds,
+        [Parameter(Mandatory)] [double] $SmoothingSeconds
+    )
+
+    $elapsedSeconds = $NewestSample.TimestampEpochSeconds - $PreviousSample.TimestampEpochSeconds
+    $grownBytes = $NewestSample.Bytes - $PreviousSample.Bytes
+    if ($elapsedSeconds -le 0 -or $grownBytes -lt 0) {
+        # A clock glitch, or a truncated file: carry the prior rate.
+        return @{ BytesPerSecond = $PriorBytesPerSecond; StartEpochSeconds = $StartEpochSeconds }
+    }
+
+    $instantBytesPerSecond = $grownBytes / $elapsedSeconds
+    if ($PriorBytesPerSecond -le 0) {
+        $firstGrowthEpochSeconds = if ($grownBytes -gt 0) { $PreviousSample.TimestampEpochSeconds } else { $null }
+        return @{ BytesPerSecond = $instantBytesPerSecond; StartEpochSeconds = $firstGrowthEpochSeconds }
+    }
+
+    $newestWeight = 1 - [Math]::Exp(-$elapsedSeconds / $SmoothingSeconds)
+    if ($null -ne $StartEpochSeconds) {
+        $meanWeight = $elapsedSeconds / ($NewestSample.TimestampEpochSeconds - $StartEpochSeconds)
+        $newestWeight = [Math]::Max($newestWeight, $meanWeight)
+    }
+    return @{
+        BytesPerSecond    = ($newestWeight * $instantBytesPerSecond) + ((1 - $newestWeight) * $PriorBytesPerSecond)
+        StartEpochSeconds = $StartEpochSeconds
+    }
+}
+
 function Update-GrowthRateWindow {
     <#
     .SYNOPSIS
@@ -152,9 +222,10 @@ function Update-GrowthRateWindow {
     SmoothedBytesPerSecond (double; a single-pole IIR filter over the per-poll
     instantaneous rate, time-constant $SmoothingSeconds -- kills the divisor jitter
     that used to ricochet the displayed delay/bitrate and the pacing decision
-    together, see the module header for the full rationale). Seeded from
-    AverageBytesPerSecond on the first update that establishes a rate (no
-    ramp-from-zero). When $SmoothingSeconds <= 0 (or omitted), SmoothedBytesPerSecond
+    together, see the module header for the full rationale). Starts at the first
+    growth, see Get-NextSmoothedRate (no ramp-from-zero),
+    SmoothingStartEpochSeconds ($null until the first growth; Get-NextSmoothedRate's
+    own state). When $SmoothingSeconds <= 0 (or omitted), SmoothedBytesPerSecond
     is an EXACT passthrough of AverageBytesPerSecond -- the resilience escape hatch
     that restores the prior raw behavior with zero smoothing.
     #>
@@ -174,9 +245,13 @@ function Update-GrowthRateWindow {
             $Window
         }
     )
-    $priorSmoothedBytesPerSecond = $null
+    $priorSmoothedBytesPerSecond = 0.0
+    $priorSmoothingStartEpochSeconds = $null
     if ($Window -is [hashtable] -and $Window.ContainsKey('SmoothedBytesPerSecond')) {
         $priorSmoothedBytesPerSecond = $Window.SmoothedBytesPerSecond
+    }
+    if ($Window -is [hashtable] -and $Window.ContainsKey('SmoothingStartEpochSeconds')) {
+        $priorSmoothingStartEpochSeconds = $Window.SmoothingStartEpochSeconds
     }
     # Captured BEFORE the new sample is appended below -- the immediately-previous
     # poll's own sample, used ONLY to derive the per-poll instantaneous rate for the
@@ -200,39 +275,20 @@ function Update-GrowthRateWindow {
         }
     }
 
-    # SmoothedBytesPerSecond defaults to the raw window average -- this IS the
-    # SmoothingSeconds<=0 passthrough (disabled smoothing, the resilience escape
-    # hatch) and the safe fallback whenever there is not yet enough history to
-    # compute a per-poll instantaneous rate.
-    $smoothedBytesPerSecond = $averageBytesPerSecond
-
+    # SmoothingSeconds <= 0 is the resilience escape hatch: an exact passthrough of the raw
+    # window average. A window's first sample has no rate yet and takes the same path.
+    $smoothing = @{ BytesPerSecond = $averageBytesPerSecond; StartEpochSeconds = $null }
     if ($SmoothingSeconds -gt 0 -and $null -ne $immediatelyPreviousSample) {
-        $instantDeltaSeconds = $newestSample.TimestampEpochSeconds - $immediatelyPreviousSample.TimestampEpochSeconds
-        if ($instantDeltaSeconds -le 0) {
-            # No forward progress between polls (or a clock glitch) -- carry the
-            # prior smoothed value rather than dividing by a zero/negative span.
-            $smoothedBytesPerSecond = if ($null -ne $priorSmoothedBytesPerSecond) { $priorSmoothedBytesPerSecond } else { 0.0 }
-        } else {
-            $instantBytesPerSecond = ($newestSample.Bytes - $immediatelyPreviousSample.Bytes) / $instantDeltaSeconds
-            if ($instantBytesPerSecond -lt 0) {
-                # Bytes went backwards (a rotation/truncation glitch) -- skip this
-                # update defensively and carry the prior smoothed value.
-                $smoothedBytesPerSecond = if ($null -ne $priorSmoothedBytesPerSecond) { $priorSmoothedBytesPerSecond } else { 0.0 }
-            } elseif ($existingSamples.Count -lt 2) {
-                # The FIRST update that establishes a rate: seed from the stable
-                # multi-sample window average rather than a single noisy per-poll
-                # delta, so there is no long ramp-from-zero.
-                $smoothedBytesPerSecond = $averageBytesPerSecond
-            } else {
-                # Single-pole IIR filter (EWMA): alpha derived from dt/tau.
-                $priorSmoothedForFilter = if ($null -ne $priorSmoothedBytesPerSecond) { $priorSmoothedBytesPerSecond } else { $averageBytesPerSecond }
-                $alpha = 1 - [Math]::Exp(-$instantDeltaSeconds / $SmoothingSeconds)
-                $smoothedBytesPerSecond = ($alpha * $instantBytesPerSecond) + ((1 - $alpha) * $priorSmoothedForFilter)
-            }
-        }
+        $smoothing = Get-NextSmoothedRate -PreviousSample $immediatelyPreviousSample -NewestSample $newestSample `
+            -PriorBytesPerSecond $priorSmoothedBytesPerSecond -StartEpochSeconds $priorSmoothingStartEpochSeconds -SmoothingSeconds $SmoothingSeconds
     }
 
-    return @{ Samples = $samples; AverageBytesPerSecond = $averageBytesPerSecond; SmoothedBytesPerSecond = $smoothedBytesPerSecond }
+    return @{
+        Samples                    = $samples
+        AverageBytesPerSecond      = $averageBytesPerSecond
+        SmoothedBytesPerSecond     = $smoothing.BytesPerSecond
+        SmoothingStartEpochSeconds = $smoothing.StartEpochSeconds
+    }
 }
 
 function Update-LiveTunableDialValues {
@@ -323,4 +379,4 @@ function Get-LastKnownGoodRecordRate {
     return $ObservedBytesPerSecond
 }
 
-Export-ModuleMember -Function Get-PacingDecision, Get-SecondsBehindLive, Update-GrowthRateWindow, Get-CatchUpSendCeiling, Update-LiveTunableDialValues, Get-LastKnownGoodRecordRate
+Export-ModuleMember -Function Get-PacingDecision, Get-SecondsBehindLive, Update-GrowthRateWindow, Get-CatchUpSendCeiling, Get-NextPacedSendTime, Update-LiveTunableDialValues, Get-LastKnownGoodRecordRate

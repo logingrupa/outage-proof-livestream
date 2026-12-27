@@ -271,6 +271,34 @@ Describe 'OffsetStore' -Tag 'Quick' {
         }
     }
 
+    Context 'Get-ResumeSeekPosition (2026-12-27 refused-forward byte skip)' {
+
+        It 'rewinds one margin behind the accepted position' {
+            Get-ResumeSeekPosition -AcceptedPosition 188000 -MarginBytes 18800 -EarliestPosition 0 | Should -Be 169200
+        }
+
+        It 'aligns down to a 188-byte packet boundary' {
+            Get-ResumeSeekPosition -AcceptedPosition 188100 -MarginBytes 0 -EarliestPosition 0 | Should -Be 188000
+        }
+
+        It 'never seeks before the start of the file' {
+            Get-ResumeSeekPosition -AcceptedPosition 1880 -MarginBytes 18800 -EarliestPosition 0 | Should -Be 0
+        }
+
+        It 'handles positions beyond 2 GB' {
+            Get-ResumeSeekPosition -AcceptedPosition 9400000000 -MarginBytes 16777120 -EarliestPosition 0 | Should -Be 9383222880
+        }
+
+        It 'stays on the same position through repeated refused connections: no skip, no drift' {
+            $position = 8973768656
+            foreach ($bytesAcceptedLocally in 3202016, 9093748, 65424, 0) {
+                $position = Get-ResumeSeekPosition -AcceptedPosition ($position + $bytesAcceptedLocally) `
+                    -MarginBytes 16777120 -EarliestPosition $position
+                $position | Should -Be 8973768656
+            }
+        }
+    }
+
     Context 'Test-ResumeStateSameSession (SESS-01)' {
 
         It 'returns $true for a fresh file (elapsed 10s, window 1800s)' {

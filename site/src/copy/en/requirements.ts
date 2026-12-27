@@ -10,10 +10,10 @@ export const requirements: RequirementsCopy = {
     {
       title: 'Relay',
       items: [
-        'An Ubuntu VPS with a public IP',
+        'A Debian 12+ or Ubuntu 22.04+ VPS with a public IP',
         'No bonded WAN required',
         'No special router required',
-        'No tunnel required',
+        'Upload clearly faster than the recording bitrate',
       ],
     },
   ],

@@ -1,0 +1,23 @@
+[Unit]
+# Phase 12 (DISK-01/DISK-02): periodic session-file retention -- deletes
+# session files provably drained by every enabled reader channel AND older
+# than RETENTION_HOURS (DISK-01), and pre-emptively evicts the oldest drained
+# sessions when free disk space drops below a rate-based threshold (DISK-02
+# runtime half). Triggered by smooth-cleanup.timer (OnUnitActiveSec); this
+# unit is never started directly in production. All decision logic lives in
+# smooth-cleanup-lib.sh (D-01..D-08) -- this file only wires the oneshot
+# execution + env.
+Description=smooth-relay session-file cleanup (DISK-01/DISK-02 disk hygiene tick)
+
+[Service]
+Type=oneshot
+# Same EnvironmentFile every other smooth-relay unit reads (RATE_BYTES_PER_HOUR,
+# DISK_HEADROOM_MINUTES, DISK_EVICT_MARGIN_MINUTES, RETENTION_HOURS,
+# READER_OFFSET_DIR, INGEST_SESSION_DIR -- see env.template Phase 12 block).
+EnvironmentFile=/etc/smooth-relay/env
+ExecStart=/opt/smooth-relay/smooth-cleanup.sh
+# Deliberately no restart directive: a oneshot triggered on a timer cadence
+# needs no restart policy of its own -- the timer's OnUnitActiveSec simply
+# fires again next tick. Overlap safety (never re-entering a still-running
+# tick concurrently) is systemd's own native "skip if unit still active"
+# behavior (Pattern 4, 12-RESEARCH.md), not a restart/lock mechanism.

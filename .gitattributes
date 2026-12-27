@@ -1,0 +1,4 @@
+# These files run on the Linux VPS; a CRLF checkout breaks bash and systemd.
+tools/smooth-relay/** text eol=lf
+tools/vps/** text eol=lf
+runs/**/*.sh text eol=lf

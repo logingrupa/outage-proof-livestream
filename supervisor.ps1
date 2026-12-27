@@ -25,6 +25,7 @@ from crash-looping on Open-TailerFileStream's FileNotFoundException (lib/Tailer.
 THE EXIT-CODE CONTRACT (pusher.ps1, D-12) is the other half of the design:
   exit 0 -- clean end-of-service (pusher.ps1:669, after Start-Pusher returns)
   exit 2 -- config validation failure (pusher.ps1:68)
+  exit 5 -- Stop now carried out (lib/ConfirmedPusher.psm1)
   anything else -- an uncaught throw under $ErrorActionPreference = 'Stop', a crash
 Both documented exits STAY DOWN, and stay down by SETTING desired=stopped rather
 than by merely not relaunching this tick. That distinction is load-bearing: after a
@@ -49,6 +50,7 @@ $ErrorActionPreference = 'Stop'
 # log directory. Plain Import-Module is a no-op when the module is already loaded.
 Import-Module (Join-Path $PSScriptRoot 'lib/Logging.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/ControlFlag.psm1')
+Import-Module (Join-Path $PSScriptRoot 'lib/DeliveryMarkers.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/Backoff.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/Dashboard.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/StatsStore.psm1')
@@ -100,6 +102,9 @@ $script:PusherExitCodeUndeliveredBacklog = 3
 # 261018 (B6): another pusher for this install already holds the per-install Pusher mutex,
 # so this launch stood down before touching anything. Neither a crash nor a finish.
 $script:PusherExitCodeAnotherPusherRunning = 4
+# Stop now (RELAY_PROTOCOL=confirmed): the VPS was told that YouTube must not play the rest.
+# Stays down like a finish, but nothing may call it one.
+$script:PusherExitCodeStoppedNow = 5
 
 $script:IdlePollIntervalMilliseconds = 1000
 
@@ -220,6 +225,14 @@ function Get-SupervisorExitDecision {
             Action          = 'WaitForRunningPusher'
             Reason          = 'another pusher for this install is already running, and this launch stood down without touching the offset or the control flag.'
             ExitReasonToken = 'another-pusher-running'
+        }
+    }
+
+    if ($ExitCode -eq $script:PusherExitCodeStoppedNow) {
+        return [pscustomobject]@{
+            Action          = 'StayDown'
+            Reason          = 'the operator pressed Stop now -- nothing more is sent. The recording is intact on disk; the lines above say whether the VPS confirmed the stop.'
+            ExitReasonToken = 'stopped-now'
         }
     }
 
@@ -570,6 +583,11 @@ function Start-DashboardHost {
             # SessionState.psm1 above -- imported here too so this script block stays
             # self-sufficient.
             Import-Module (Join-Path $ScriptRoot 'lib/NicTelemetry.psm1')
+            # 261101-yrc: the ApiYoutubeReconnect route resolves via Dashboard.psm1's own
+            # YoutubeReconnect.psm1 import (which brings lib/SmoothRelayUnits.psm1 and
+            # lib/SshCommand.psm1 with it), same reason as SessionState.psm1 above --
+            # imported here too so this script block stays self-sufficient.
+            Import-Module (Join-Path $ScriptRoot 'lib/YoutubeReconnect.psm1')
             Import-Module (Join-Path $ScriptRoot 'lib/Dashboard.psm1')
 
             # Stop-PusherProcesses only resolves against THIS runspace's own truly
@@ -1296,6 +1314,7 @@ function Invoke-Supervisor {
         [string] $StateFilePath = $null,
         [string] $SessionStateFilePath = $null,
         [bool] $AutoPickupEnabled = $false,
+        [string] $RelayProtocol = '',
         # Dashboard restart knobs (261011-ugi): code-level defaults, also the test hooks.
         # Deliberately not wired to .env.
         [int] $DashboardRestartMaximumAttempts = $script:DashboardRestartMaximumAttempts,
@@ -1419,7 +1438,11 @@ function Invoke-Supervisor {
         # nothing is launched; the retry is silent on failure (the failure was logged once).
         if ($stayDownFlagWritePending) {
             try {
-                Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
+                if ($RelayProtocol -eq 'confirmed') {
+                    Set-PusherDesiredStateIfUnchanged -ControlFilePath $ControlFilePath -ExpectedToken $launchControlToken -DesiredState 'stopped' | Out-Null
+                } else {
+                    Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
+                }
                 $stayDownFlagWritePending = $false
                 Write-Log -Level Info -Message "Control flag set back to 'stopped' on retry."
             } catch { }
@@ -1427,7 +1450,7 @@ function Invoke-Supervisor {
             continue
         }
 
-        if ($desiredState -ne 'streaming') {
+        if (-not (Test-PusherLaunchWanted -ControlFilePath $ControlFilePath -RelayProtocol $RelayProtocol)) {
             $consecutiveCrashCount = 0
             # 260718-epo/FEAT-C: config-gated auto-pickup -- own never-throw contract
             # (Invoke-AutoPickupTick's whole body is try/catch-guarded), kept strictly
@@ -1487,13 +1510,14 @@ function Invoke-Supervisor {
             # and stale by the time the launch happened. This also preserves the
             # pre-existing guarantee that the flag is always the last thing consulted
             # before a pusher is spawned.
-            if ((Get-PusherDesiredState -ControlFilePath $ControlFilePath) -ne 'streaming') {
+            if (-not (Test-PusherLaunchWanted -ControlFilePath $ControlFilePath -RelayProtocol $RelayProtocol)) {
                 Write-Log -Level Info -Message 'Relaunch cancelled -- the operator stopped streaming during the backoff.'
                 $consecutiveCrashCount = 0
                 continue
             }
         }
 
+        $launchControlToken = (Read-PusherControlSnapshot -ControlFilePath $ControlFilePath).Token
         $pusherProcess = Start-PusherProcess -ScriptRoot $ScriptRoot
         $pusherWaitResult = Wait-PusherProcessExit -PusherProcess $pusherProcess `
             -DashboardHostState $dashboardHostState -DashboardRecoveryParameters $dashboardRecoveryParameters
@@ -1540,7 +1564,13 @@ function Invoke-Supervisor {
                     $finishedRecordingFile = $null
                     if (-not [string]::IsNullOrEmpty($RecordingFolderPath) -and -not [string]::IsNullOrEmpty($RecordingFilenameGlob)) {
                         try {
-                            $finishedRecordingFile = Get-NewestMatchingRecordingFile -RecordingFolderPath $RecordingFolderPath -RecordingFilenameGlob $RecordingFilenameGlob
+                            # A confirmed pusher exits as soon as the NEXT recording starts, so the newest
+                            # file may not be the finished one; its last stats name the right file.
+                            $finishedRecordingFile = if ($RelayProtocol -eq 'confirmed') {
+                                Get-LastPublishedRecordingFile -StatsFilePath (Join-Path $ScriptRoot 'state/stats.json')
+                            } else {
+                                Get-NewestMatchingRecordingFile -RecordingFolderPath $RecordingFolderPath -RecordingFilenameGlob $RecordingFilenameGlob
+                            }
                         } catch {
                             Write-Log -Level Warning -Message "Could not resolve the just-finished recording file for session state -- recording it as unknown: $($_.Exception.Message)"
                         }
@@ -1570,7 +1600,13 @@ function Invoke-Supervisor {
             # is still on disk, so a later supervisor restart that found desired still
             # 'streaming' would re-send the resume margin as duplicate bytes.
             try {
-                Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
+                # A confirmed pusher ends its own phase; this is for one that could not (exit 2).
+                if ($RelayProtocol -eq 'confirmed') {
+                    if ($pusherExitCode -eq $script:PusherExitCodeConfigError) { Clear-DeliveryMarker -StateDirectory (Split-Path -Parent $ControlFilePath) -Kind FinishPending }
+                    Set-PusherDesiredStateIfUnchanged -ControlFilePath $ControlFilePath -ExpectedToken $launchControlToken -DesiredState 'stopped' | Out-Null
+                } else {
+                    Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
+                }
             } catch {
                 # A throw here used to end the supervisor with exit 1 and no pusher
                 # relaunched until the next watchdog. Hold instead and retry every tick.
@@ -1729,6 +1765,7 @@ function Invoke-SupervisorEntryPoint {
         $recordingFilenameGlob = $null
         $stateFilePath = $null
         $autoPickupEnabled = $false
+        $relayProtocol = ''
         try {
             $config = Read-PusherConfig -Path (Join-Path $ScriptRoot '.env')
             $config = Resolve-PusherConfigPaths -Config $config -ScriptRoot $ScriptRoot
@@ -1741,6 +1778,7 @@ function Invoke-SupervisorEntryPoint {
             $recordingFilenameGlob = $config.RecordingFilenameGlob
             $stateFilePath = $config.StateFilePath
             $autoPickupEnabled = $config.AutoPickupEnabled
+            $relayProtocol = $config.RelayProtocol
         } catch {
             Write-Log -Level Error -Message "Failed to read .env for DASHBOARD_PORT/AUTO_PICKUP -- the dashboard is disabled and auto-pickup stays inert for this run, but the supervisor still starts and streaming is unaffected. ($($_.Exception.Message))"
         }
@@ -1756,7 +1794,8 @@ function Invoke-SupervisorEntryPoint {
             -RecordingFilenameGlob $recordingFilenameGlob `
             -StateFilePath $stateFilePath `
             -SessionStateFilePath $sessionStateFilePath `
-            -AutoPickupEnabled $autoPickupEnabled
+            -AutoPickupEnabled $autoPickupEnabled `
+            -RelayProtocol $relayProtocol
     } catch {
         $exitCode = 1
         try {

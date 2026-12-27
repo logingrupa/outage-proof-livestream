@@ -23,7 +23,7 @@
 # ControlFlag, PusherProcess, StatsStore, Clock, Config, Dashboard) and dot-sources
 # cut.ps1 at ITS OWN top level (05-07-SUMMARY.md's confirmed finding: a command called
 # from inside an imported module only resolves against the caller's truly global
-# functions, never a nested scriptblock's local ones -- Stop-PusherProcesses would
+# functions, never a nested scriptblock's local ones -- Invoke-Cut would
 # otherwise throw CommandNotFoundException from inside the 'cut' action).
 #
 # EPHEMERAL PORTS ONLY (Wave 0 Gaps): every port is discovered at runtime via a
@@ -105,7 +105,7 @@ BeforeAll {
         Import-Module (Join-Path $RepoRootPath 'lib/Rotation.psm1')
         Import-Module (Join-Path $RepoRootPath 'lib/Dashboard.psm1')
 
-        # Stop-PusherProcesses only resolves against THIS runspace's own truly global
+        # Invoke-Cut only resolves against THIS runspace's own truly global
         # functions when called from inside Dashboard.psm1's Invoke-
         # DashboardRequestHandler (05-07-SUMMARY.md's confirmed finding) -- dot-source
         # at this script block's own top level, mirroring supervisor.ps1's
@@ -170,8 +170,8 @@ BeforeAll {
         $scriptRoot = Join-Path $workDir 'scriptroot'
         New-Item -ItemType Directory -Path $scriptRoot -Force | Out-Null
 
-        $envFilePath = Join-Path $workDir '.env'
-        $envFixtureContent = "# integration test fixture .env`n`nRELAY_PORT=8890`nSRT_PASSPHRASE=canary-do-not-leak`nMY_OWN_NOTE=keepme`n"
+        $envFilePath = Join-Path $scriptRoot '.env'
+        $envFixtureContent = "# integration test fixture .env`n`nRELAY_PORT=8890`nRELAY_PROTOCOL=tcp`nSRT_PASSPHRASE=canary-do-not-leak`nMY_OWN_NOTE=keepme`n"
         [System.IO.File]::WriteAllText($envFilePath, $envFixtureContent)
 
         $recordingFolderPath = Join-Path $workDir 'recordings'
@@ -349,7 +349,7 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
 
             $response.StatusCode | Should -Be 200
             ($response.Headers['Content-Type'] -join '') | Should -Match 'text/html; charset=utf-8'
-            $response.Content | Should -Match 'id="delay-value"'
+            $response.Content | Should -Match 'id="headline"'
         } finally {
             Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
         }
@@ -381,11 +381,11 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
 
             $viewModel = $response.Content | ConvertFrom-Json
             $expectedProperties = @(
-                'ConnectionState', 'StartEnabled', 'StopEnabled', 'CutEnabled', 'IsStale',
+                'ConnectionState', 'PusherProcessAlive', 'StartEnabled', 'StopEnabled', 'CutEnabled', 'StopNowEnabled', 'IsStale',
                 'SecondsSinceUpdate', 'DelaySecondsBehindLive', 'DrainEtaSeconds', 'SentBytes',
                 'PendingBytes', 'TotalBytes', 'SendBytesPerSecond', 'RecordBytesPerSecond',
                 'BackoffAttemptNumber', 'CumulativeReconnectCount', 'OutageActive',
-                'LastClassificationCause', 'CatchUpCapUtilization', 'Reason'
+                'LastClassificationCause', 'CatchUpCapUtilization', 'delivery', 'StopNowRequested', 'Reason'
             )
             $actualPropertyNames = @($viewModel.PSObject.Properties.Name)
             foreach ($propertyName in $expectedProperties) {
@@ -441,6 +441,144 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
         } finally {
             if ($dashboardHost) { Stop-DashboardIntegrationHost -DashboardHost $dashboardHost }
             Stop-DashboardIntegrationFakePusherProcess -Process $fakePusherProcess
+        }
+    }
+
+    It 'delivery reaches the browser complete, with ackAgeSeconds added and nothing flattened by the JSON depth' {
+        $fixture = New-DashboardIntegrationFixture
+        $dashboardHost = Start-DashboardIntegrationHost -Fixture $fixture
+        try {
+            $delivery = [ordered]@{
+                segmentId               = '20261227-080000-1a2b3c4d-00000000000000'
+                recordedBytes           = 750000
+                confirmedBytes          = 500000
+                recordBytesPerSecond    = 90000.0
+                confirmedBytesPerSecond = 100000.0
+                networkUp               = $true
+                lastAckEpochSeconds     = Get-MonotonicSeconds
+                phase                   = 'streaming'
+                channels                = [ordered]@{
+                    lv = [ordered]@{ bufferedBytes = 400000; state = 'sending' }
+                    ru = [ordered]@{ bufferedBytes = 300000; state = 'down' }
+                }
+            }
+            Save-PusherStats -StatsFilePath $fixture.StatsFilePath -PusherState 'Streaming' `
+                -RecordingFilePath 'recording-001.ts' -OffsetBytes 500000 -FileLengthBytes 750000 `
+                -SendBytesPerSecond 100000.0 -RecordBytesPerSecond 90000.0 -SecondsBehindLive 4.5 `
+                -BackoffAttemptNumber 0 -CumulativeReconnectCount 0 -CatchUpCapUtilization 0.5 `
+                -OutageActive $false -StaleWithinSeconds 30.0 -Delivery $delivery
+
+            $response = Invoke-WebRequest -Uri "http://localhost:$($dashboardHost.Port)/api/stats" -UseBasicParsing -SkipHttpErrorCheck
+            $served = ($response.Content | ConvertFrom-Json).delivery
+
+            $served.confirmedBytes | Should -Be 500000
+            $served.channels.lv.bufferedBytes | Should -Be 400000
+            $served.channels.ru.state | Should -Be 'down'
+            $served.ackAgeSeconds | Should -BeGreaterOrEqual 0
+            $served.ackAgeSeconds | Should -BeLessThan 20
+        } finally {
+            Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
+        }
+    }
+
+    It 'the fixture preview serves the real page with the chosen fixture and refuses every command' {
+        $port = Get-DashboardIntegrationEphemeralPort
+        $previewScriptPath = Join-Path $script:RepoRootPath 'tests/Show-DashboardFixture.ps1'
+        $preview = Start-Process -FilePath 'pwsh' -PassThru -WindowStyle Hidden `
+            -ArgumentList @('-NoProfile', '-File', "`"$previewScriptPath`"", '-Fixture', 'network-down', '-Port', $port)
+        try {
+            $request = @{ SkipHttpErrorCheck = $true; UseBasicParsing = $true }
+            $page = $null
+            for ($attempt = 1; $null -eq $page -and $attempt -le 60; $attempt++) {
+                try { $page = Invoke-WebRequest -Uri "http://localhost:$port/" @request } catch { Start-Sleep -Milliseconds 250 }
+            }
+
+            $page.Content | Should -Be (Get-Content -LiteralPath (Join-Path $script:RealDashboardRootPath 'index.html') -Raw)
+            $stats = (Invoke-WebRequest -Uri "http://localhost:$port/api/stats" @request).Content | ConvertFrom-Json
+            $stats.delivery.networkUp | Should -BeFalse
+            (Invoke-WebRequest -Uri "http://localhost:$port/api/control" -Method Post -Body '{"action":"cut"}' -SkipHttpErrorCheck).StatusCode | Should -Be 403
+        } finally {
+            Stop-Process -Id $preview.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'cut over <Transport>, through the supervisor''s own dashboard host: pusher killed, flag <DesiredState>, skip requested=<IsSkipRequested>' -ForEach @(
+        @{ Transport = 'confirmed'; DesiredState = 'streaming'; IsSkipRequested = $true }
+        @{ Transport = 'tcp'; DesiredState = 'stopped'; IsSkipRequested = $false }
+    ) {
+        # An install of its own, because Start-DashboardHost loads everything from ScriptRoot.
+        $scriptRoot = Join-Path $TestDrive "install-$Transport"
+        New-Item -ItemType Directory -Path (Join-Path $scriptRoot 'state') -Force | Out-Null
+        foreach ($name in 'lib', 'dashboard', 'cut.ps1') { Copy-Item -LiteralPath (Join-Path $script:RepoRootPath $name) -Destination $scriptRoot -Recurse }
+        Set-Content -LiteralPath (Join-Path $scriptRoot '.env') -Value "RELAY_HOST=127.0.0.1`nRELAY_PROTOCOL=$Transport"
+        $controlFilePath = Join-Path $scriptRoot 'state/control.json'
+        $skipRequestPath = Join-Path $scriptRoot 'state/skip-to-live.marker'
+        . (Join-Path $script:RepoRootPath 'supervisor.ps1')
+        Import-Module (Join-Path $script:RepoRootPath 'lib/DeliveryStore.psm1')
+
+        $recordingPath = Join-Path $scriptRoot 'recording.ts'
+        Set-Content -LiteralPath $recordingPath -Value 'video'
+        $deliveryState = Read-DeliveryState -StateDirectory (Join-Path $scriptRoot 'state')
+        Add-DeliverySegment -DeliveryState $deliveryState -RecordingFilePath $recordingPath | Out-Null
+        Save-DeliveryState -StateDirectory (Join-Path $scriptRoot 'state') -DeliveryState $deliveryState
+        Set-PusherDesiredState -ControlFilePath $controlFilePath -DesiredState 'streaming'
+
+        $pusher = Start-DashboardIntegrationFakePusherProcess -ScriptRoot $scriptRoot
+        $port = Get-DashboardIntegrationEphemeralPort
+        $dashboardHost = Start-DashboardHost -ScriptRoot $scriptRoot -DashboardPort $port -ControlFilePath $controlFilePath
+        try {
+            $response = Invoke-WebRequest -Uri "http://localhost:$port/api/control" -Method Post -Body '{"action":"cut"}' `
+                -Headers @{ Origin = "http://localhost:$port" } -SkipHttpErrorCheck
+
+            $response.StatusCode | Should -Be 200 -Because $response.Content
+            $pusher.WaitForExit(5000) | Should -BeTrue
+            (Get-Content -LiteralPath $controlFilePath -Raw | ConvertFrom-Json).desired | Should -Be $DesiredState
+            Test-Path -LiteralPath $skipRequestPath | Should -Be $IsSkipRequested
+        } finally {
+            Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
+            Stop-DashboardIntegrationFakePusherProcess -Process $pusher
+        }
+    }
+
+    It 'Start rewrites the flag file even when it already says streaming, which ends the playout' {
+        $fixture = New-DashboardIntegrationFixture
+        $dashboardHost = Start-DashboardIntegrationHost -Fixture $fixture
+        try {
+            Set-PusherDesiredState -ControlFilePath $fixture.ControlFilePath -DesiredState 'streaming'
+            $writtenBefore = (Get-Item -LiteralPath $fixture.ControlFilePath).LastWriteTimeUtc
+            Start-Sleep -Milliseconds 50
+
+            (Invoke-WebRequest -Uri "http://localhost:$($dashboardHost.Port)/api/control" -Method Post -Body '{"action":"start"}' `
+                -Headers @{ Origin = "http://localhost:$($dashboardHost.Port)" } -SkipHttpErrorCheck).StatusCode | Should -Be 200
+
+            (Get-Item -LiteralPath $fixture.ControlFilePath).LastWriteTimeUtc | Should -BeGreaterThan $writtenBefore
+            Get-PusherDesiredState -ControlFilePath $fixture.ControlFilePath | Should -Be 'streaming'
+        } finally {
+            Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
+        }
+    }
+
+    It 'Stop now: a same-origin POST writes stopped-now, a forged Origin changes nothing' {
+        $fixture = New-DashboardIntegrationFixture
+        $dashboardHost = Start-DashboardIntegrationHost -Fixture $fixture
+        try {
+            Set-PusherDesiredState -ControlFilePath $fixture.ControlFilePath -DesiredState 'streaming'
+            $request = @{
+                Uri                = "http://localhost:$($dashboardHost.Port)/api/control"
+                Method             = 'Post'
+                Body               = '{"action":"stop-now"}'
+                ContentType        = 'application/json'
+                UseBasicParsing    = $true
+                SkipHttpErrorCheck = $true
+            }
+
+            (Invoke-WebRequest @request -Headers @{ Origin = 'http://evil.example.com' }).StatusCode | Should -Be 403
+            (Get-Content -LiteralPath $fixture.ControlFilePath -Raw | ConvertFrom-Json).desired | Should -Be 'streaming'
+
+            (Invoke-WebRequest @request -Headers @{ Origin = "http://localhost:$($dashboardHost.Port)" }).StatusCode | Should -Be 200
+            (Get-Content -LiteralPath $fixture.ControlFilePath -Raw | ConvertFrom-Json).desired | Should -Be 'stopped-now'
+        } finally {
+            Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
         }
     }
 
@@ -614,6 +752,18 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
             $response.StatusCode | Should -Be 200
             $response.Content | Should -Not -Match 'canary-do-not-leak' -Because 'the raw SRT passphrase must never reach the HTTP surface'
             $response.Content | Should -Match '\*\*\*REDACTED\*\*\*' -Because 'Get-RedactedConfig must be what actually serves this route'
+        } finally {
+            Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
+        }
+    }
+
+    It 'offers no reconnect channels while the VPS admin connection is not configured' {
+        $fixture = New-DashboardIntegrationFixture
+        $dashboardHost = Start-DashboardIntegrationHost -Fixture $fixture
+        try {
+            $config = Invoke-RestMethod -Uri "http://localhost:$($dashboardHost.Port)/api/config"
+            $config.PSObject.Properties.Name | Should -Contain 'ReconnectChannels'
+            @($config.ReconnectChannels).Count | Should -Be 0
         } finally {
             Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
         }

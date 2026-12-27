@@ -63,6 +63,39 @@ Describe 'StatsStore' -Tag 'Quick' {
         $restored.staleAfterEpochSeconds | Should -BeOfType [double]
     }
 
+    It 'Get-LastPublishedRecordingFile returns the named file, and $null for <Name>' -ForEach @(
+        @{ Name = 'a missing stats file'; Content = $null }
+        @{ Name = 'stats without a path'; Content = '{"pusherState":"Stopped"}' }
+        @{ Name = 'a recording that is gone'; Content = '{"recordingFilePath":"C:\\no\\such.ts"}' }
+    ) {
+        $statsPath = Join-Path $TestDrive "$([Guid]::NewGuid()).json"
+        if ($Content) { [System.IO.File]::WriteAllText($statsPath, $Content) }
+        Get-LastPublishedRecordingFile -StatsFilePath $statsPath | Should -BeNullOrEmpty
+
+        $recordingPath = Join-Path $TestDrive 'finished.ts'
+        [System.IO.File]::WriteAllText($recordingPath, 'x')
+        @{ recordingFilePath = $recordingPath } | ConvertTo-Json | Set-Content -LiteralPath $statsPath
+        (Get-LastPublishedRecordingFile -StatsFilePath $statsPath).FullName | Should -Be $recordingPath
+    }
+
+    It 'writes the delivery object down to the channel states, and null for the older transports' {
+        $parameters = @{
+            StatsFilePath = $script:StatsFilePath; PusherState = 'Streaming'; OffsetBytes = 1; FileLengthBytes = 2
+            SendBytesPerSecond = 0; RecordBytesPerSecond = 0; SecondsBehindLive = 0; BackoffAttemptNumber = 0
+            CumulativeReconnectCount = 0; CatchUpCapUtilization = 0; OutageActive = $false
+        }
+        $delivery = [ordered]@{ phase = 'streaming'; lastAckEpochSeconds = $null; channels = [ordered]@{ ru = [ordered]@{ bufferedBytes = [long] 6000000000; state = 'down' } } }
+
+        Save-PusherStats @parameters -RelayProtocol 'confirmed' -Delivery $delivery
+        $restored = Read-PusherStats -StatsFilePath $script:StatsFilePath
+        $restored.delivery.channels.ru.bufferedBytes | Should -Be 6000000000
+        $restored.delivery.channels.ru.state | Should -Be 'down'
+        $restored.delivery.lastAckEpochSeconds | Should -BeNullOrEmpty
+
+        Save-PusherStats @parameters
+        (Read-PusherStats -StatsFilePath $script:StatsFilePath).delivery | Should -BeNullOrEmpty
+    }
+
     It 'round-trips a numeric lastSuccessfulSendEpochSeconds as a double (DASH-08)' {
         Save-PusherStats -StatsFilePath $script:StatsFilePath -PusherState 'Streaming' `
             -RecordingFilePath 'D:\recording.ts' -OffsetBytes 4000000000 -FileLengthBytes 5000000000 `

@@ -369,6 +369,66 @@ Describe 'Dashboard' -Tag 'Quick' {
         }
     }
 
+    Context 'Get-DashboardViewModel -- delivery and StopNowEnabled' {
+
+        BeforeAll {
+            function Get-DeliveryViewModel {
+                param([hashtable] $Overrides, [bool] $PusherProcessAlive = $true)
+                $stats = New-DashboardTestStats -NowMonotonicSeconds 100.0 -Overrides $Overrides
+                return Get-DashboardViewModel -ControlFlagDesiredState 'streaming' -PusherProcessAlive $PusherProcessAlive `
+                    -Stats $stats -NowMonotonicSeconds 100.0
+            }
+        }
+
+        It 'passes every published field through and adds the age of the last ACK' {
+            $channels = [pscustomobject]@{ lv = [pscustomobject]@{ bufferedBytes = 5; state = 'sending' } }
+            $delivery = [pscustomobject]@{ segmentId = 'a'; confirmedBytes = 7; lastAckEpochSeconds = 98.5; channels = $channels }
+
+            $result = (Get-DeliveryViewModel -Overrides @{ delivery = $delivery }).delivery
+
+            $result.segmentId | Should -Be 'a'
+            $result.confirmedBytes | Should -Be 7
+            $result.channels.lv.state | Should -Be 'sending'
+            $result.ackAgeSeconds | Should -Be 1.5
+            $delivery.PSObject.Properties.Name | Should -Not -Contain 'ackAgeSeconds' -Because 'the input is not changed'
+        }
+
+        It 'reports an unknown age for <Name>' -ForEach @(
+            @{ Name = 'no ACK yet'; LastAckEpochSeconds = $null }
+            @{ Name = 'text instead of a number'; LastAckEpochSeconds = 'soon' }
+            @{ Name = 'a time from before a reboot'; LastAckEpochSeconds = 5000.0 }
+        ) {
+            $delivery = [pscustomobject]@{ lastAckEpochSeconds = $LastAckEpochSeconds }
+            (Get-DeliveryViewModel -Overrides @{ delivery = $delivery }).delivery.ackAgeSeconds | Should -BeNullOrEmpty
+        }
+
+        It 'is null when the pusher publishes no usable delivery data' {
+            (Get-DeliveryViewModel -Overrides @{}).delivery | Should -BeNullOrEmpty
+            (Get-DeliveryViewModel -Overrides @{ delivery = $null }).delivery | Should -BeNullOrEmpty
+            (Get-DeliveryViewModel -Overrides @{ delivery = 5 }).delivery | Should -BeNullOrEmpty
+        }
+
+        It 'Start is <Expected> with a running pusher in phase <Phase>, stale=<IsStale>' -ForEach @(
+            @{ Phase = 'finished'; IsStale = $false; Expected = $true }
+            @{ Phase = 'finished'; IsStale = $true; Expected = $false }
+            @{ Phase = 'finishing'; IsStale = $false; Expected = $false }
+            @{ Phase = 'streaming'; IsStale = $false; Expected = $false }
+        ) {
+            $staleAfterEpochSeconds = if ($IsStale) { 99.0 } else { 103.0 }
+            $result = Get-DeliveryViewModel -Overrides @{ delivery = [pscustomobject]@{ phase = $Phase }; staleAfterEpochSeconds = $staleAfterEpochSeconds }
+            $result.StartEnabled | Should -Be $Expected
+            $result.PusherProcessAlive | Should -BeTrue
+        }
+
+        It 'keeps Stop now available during a drain, and after the pusher exited only with confirmed delivery' {
+            $draining = Get-DeliveryViewModel -Overrides @{ pusherState = 'Draining' }
+            $draining.StopEnabled | Should -BeFalse
+            $draining.StopNowEnabled | Should -BeTrue
+            (Get-DeliveryViewModel -Overrides @{ relayProtocol = 'tcp' } -PusherProcessAlive $false).StopNowEnabled | Should -BeFalse
+            (Get-DeliveryViewModel -Overrides @{ relayProtocol = 'confirmed' } -PusherProcessAlive $false).StopNowEnabled | Should -BeTrue
+        }
+    }
+
     Context 'Get-DashboardViewModel -- drain ETA honesty (D-13: never fabricated)' {
 
         It 'Test 9 (DrainEta honest): pending / send rate, computed exactly' {
@@ -928,6 +988,18 @@ Describe 'Dashboard' -Tag 'Quick' {
         It 'Test 10l (05.1-04): (GET, /api/recordings/delete) -> MethodNotAllowed, not a 404 -- the route exists' {
             Get-DashboardRouteMatch -HttpMethod 'GET' -UrlPath '/api/recordings/delete' | Should -Be 'MethodNotAllowed'
         }
+
+        It 'Test 10m (261101-yrc D-01): (POST, /api/youtube-reconnect) -> ApiYoutubeReconnect' {
+            Get-DashboardRouteMatch -HttpMethod 'POST' -UrlPath '/api/youtube-reconnect' | Should -Be 'ApiYoutubeReconnect'
+        }
+
+        It 'Test 10n (261101-yrc D-01): (GET, /api/youtube-reconnect) -> MethodNotAllowed, not a 404 -- the route exists' {
+            Get-DashboardRouteMatch -HttpMethod 'GET' -UrlPath '/api/youtube-reconnect' | Should -Be 'MethodNotAllowed'
+        }
+
+        It 'Test 10o (261101-yrc D-01): a query string never changes the route -- (POST, /api/youtube-reconnect?channel=ru) -> ApiYoutubeReconnect' {
+            Get-DashboardRouteMatch -HttpMethod 'POST' -UrlPath '/api/youtube-reconnect?channel=ru' | Should -Be 'ApiYoutubeReconnect'
+        }
     }
 }
 
@@ -950,6 +1022,11 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
         $script:ConfigModulePath = Join-Path $PSScriptRoot '../lib/Config.psm1'
         $script:ProbeStoreModulePath = Join-Path $PSScriptRoot '../lib/ProbeStore.psm1'
         $script:SessionStateModulePath = Join-Path $PSScriptRoot '../lib/SessionState.psm1'
+        # 261101-yrc: imported -Force per test BEFORE Dashboard.psm1 (whose own nested
+        # import then reuses this instance), so the per-channel cooldown held in its
+        # script scope starts fresh in every test and Mock -ModuleName YoutubeReconnect
+        # has exactly one module instance to bind to.
+        $script:YoutubeReconnectModulePath = Join-Path $PSScriptRoot '../lib/YoutubeReconnect.psm1'
         $script:CutScriptPath = Join-Path $PSScriptRoot '../cut.ps1'
 
         function New-FakeDashboardContext {
@@ -1009,6 +1086,7 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
         Remove-Module Config -ErrorAction SilentlyContinue
         Remove-Module ProbeStore -ErrorAction SilentlyContinue
         Remove-Module SessionState -ErrorAction SilentlyContinue
+        Remove-Module YoutubeReconnect -ErrorAction SilentlyContinue
         Remove-Module Logging -ErrorAction SilentlyContinue
 
         Import-Module $script:LoggingModulePath -Force
@@ -1020,9 +1098,10 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
         Import-Module $script:ConfigModulePath -Force
         Import-Module $script:ProbeStoreModulePath -Force
         Import-Module $script:SessionStateModulePath -Force
+        Import-Module $script:YoutubeReconnectModulePath -Force
         Import-Module $script:DashboardModulePath -Force
 
-        # Stop-PusherProcesses is top-level in cut.ps1 (never a module, D-08's own
+        # Invoke-Cut is top-level in cut.ps1 (never a module, D-08's own
         # convention -- see cut.ps1's header), so it is brought into scope here the same
         # way 05-09 brings it into supervisor.ps1's session: dot-source, never a copy
         # (DRY). The bottom `if ($MyInvocation.InvocationName -ne '.')` guard keeps the
@@ -1035,7 +1114,7 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
         # local ones. Test 4/6's Mock -ModuleName Dashboard replaces this global function
         # from inside the module's own session state, exactly as it will for the real one.
         . $script:CutScriptPath
-        Set-Item -Path 'function:global:Stop-PusherProcesses' -Value (Get-Item 'function:Stop-PusherProcesses').ScriptBlock
+        Set-Item -Path 'function:global:Invoke-Cut' -Value (Get-Item 'function:Invoke-Cut').ScriptBlock
 
         $script:HandlerTestRoot = Join-Path $TestDrive ([Guid]::NewGuid())
         New-Item -ItemType Directory -Path $script:HandlerTestRoot -Force | Out-Null
@@ -1068,6 +1147,7 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
         Remove-Module Config -ErrorAction SilentlyContinue
         Remove-Module ProbeStore -ErrorAction SilentlyContinue
         Remove-Module SessionState -ErrorAction SilentlyContinue
+        Remove-Module YoutubeReconnect -ErrorAction SilentlyContinue
         Remove-Module Logging -ErrorAction SilentlyContinue
     }
 
@@ -1230,7 +1310,7 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
 
         It 'Test 2: {action:start} with a valid Origin calls Set-PusherDesiredState streaming exactly once and returns 200' {
             Mock Set-PusherDesiredState -ModuleName Dashboard { }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
 
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
                 -Headers @{ Origin = 'http://localhost:8787' } `
@@ -1239,40 +1319,72 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
 
             $context.Response.StatusCode | Should -Be 200
             Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 1 -Exactly -ParameterFilter { $DesiredState -eq 'streaming' }
-            Should -Invoke Stop-PusherProcesses -ModuleName Dashboard -Times 0
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
 
-        It 'Test 3: {action:stop} calls Set-PusherDesiredState stopped exactly once and never calls Stop-PusherProcesses' {
-            Mock Set-PusherDesiredState -ModuleName Dashboard { }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { }
+        It 'Test 3: {action:stop} calls Request-PusherFinish exactly once and never calls Invoke-Cut' {
+            Mock Request-PusherFinish -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
 
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
                 -Headers @{ Origin = 'http://localhost:8787' } `
                 -BodyBytes ([System.Text.Encoding]::UTF8.GetBytes('{"action":"stop"}'))
             Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
 
-            Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 1 -Exactly -ParameterFilter { $DesiredState -eq 'stopped' }
-            Should -Invoke Stop-PusherProcesses -ModuleName Dashboard -Times 0
+            Should -Invoke Request-PusherFinish -ModuleName Dashboard -Times 1 -Exactly -ParameterFilter { $ControlFilePath -eq $script:HandlerParams.ControlFilePath }
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
 
-        It 'Test 4 (order is the contract): {action:cut} calls Set-PusherDesiredState stopped BEFORE Stop-PusherProcesses' {
-            $script:cutCallOrder = [System.Collections.Generic.List[string]]::new()
-            Mock Set-PusherDesiredState -ModuleName Dashboard { $script:cutCallOrder.Add("Set:$DesiredState") }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { $script:cutCallOrder.Add('Stop') }
+        It 'Test 4: {action:cut} hands the whole cut to cut.ps1 and answers <StatusCode> when it <Outcome>' -ForEach @(
+            @{ Outcome = 'works'; CutBody = { return 0 }; StatusCode = 200 }
+            @{ Outcome = 'throws'; CutBody = { throw 'the pusher could not be stopped' }; StatusCode = 500 }
+        ) {
+            Mock Set-PusherDesiredState -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard $CutBody
 
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
                 -Headers @{ Origin = 'http://localhost:8787' } `
                 -BodyBytes ([System.Text.Encoding]::UTF8.GetBytes('{"action":"cut"}'))
             Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
 
-            $script:cutCallOrder.Count | Should -Be 2 -Because 'both the flag write and the kill must have run'
-            $script:cutCallOrder[0] | Should -Be 'Set:stopped' -Because 'cut.ps1''s flag-before-kill order is load-bearing (a kill-first ordering lets the supervisor relaunch the stream the operator just cut)'
-            $script:cutCallOrder[1] | Should -Be 'Stop'
+            $context.Response.StatusCode | Should -Be $StatusCode
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 1 -Exactly -ParameterFilter {
+                $ControlFilePath -eq $script:HandlerParams.ControlFilePath -and $ScriptRoot -eq $script:HandlerParams.ScriptRoot
+            }
+            Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 0 -Because 'cut.ps1 owns the flag'
+        }
+
+        It '{action:stop-now} writes stopped-now and leaves the pusher alive to tell the VPS' {
+            Mock Set-PusherDesiredState -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
+
+            $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
+                -Headers @{ Origin = 'http://localhost:8787' } `
+                -BodyBytes ([System.Text.Encoding]::UTF8.GetBytes('{"action":"stop-now"}'))
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 200
+            Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 1 -Exactly -ParameterFilter { $DesiredState -eq 'stopped-now' }
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
+        }
+
+        It '{action:stop-now} from a foreign Origin does nothing' {
+            Mock Set-PusherDesiredState -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
+
+            $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
+                -Headers @{ Origin = 'http://evil.example.com' } `
+                -BodyBytes ([System.Text.Encoding]::UTF8.GetBytes('{"action":"stop-now"}'))
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 403
+            Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 0
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
 
         It 'Test 5: an unrecognised action returns 400 and calls neither control function' {
             Mock Set-PusherDesiredState -ModuleName Dashboard { }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
 
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
                 -Headers @{ Origin = 'http://localhost:8787' } `
@@ -1281,12 +1393,12 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
 
             $context.Response.StatusCode | Should -Be 400
             Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 0
-            Should -Invoke Stop-PusherProcesses -ModuleName Dashboard -Times 0
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
 
         It 'Test 6 (the CSRF gate): a foreign Origin returns 403 and the side effect never happens' {
             Mock Set-PusherDesiredState -ModuleName Dashboard { }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
 
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
                 -Headers @{ Origin = 'http://evil.example.com' } `
@@ -1295,12 +1407,12 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
 
             $context.Response.StatusCode | Should -Be 403
             Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 0
-            Should -Invoke Stop-PusherProcesses -ModuleName Dashboard -Times 0
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
 
         It 'Test 15: malformed JSON body returns 400, not 500, and does not throw' {
             Mock Set-PusherDesiredState -ModuleName Dashboard { }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
 
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
                 -Headers @{ Origin = 'http://localhost:8787' } `
@@ -1309,12 +1421,12 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
             { Invoke-DashboardRequestHandler @script:HandlerParams -Context $context } | Should -Not -Throw
             $context.Response.StatusCode | Should -Be 400
             Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 0
-            Should -Invoke Stop-PusherProcesses -ModuleName Dashboard -Times 0
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
 
         It 'Test 16: a body larger than the configured cap returns 413 and is never parsed' {
             Mock Set-PusherDesiredState -ModuleName Dashboard { }
-            Mock Stop-PusherProcesses -ModuleName Dashboard { }
+            Mock Invoke-Cut -ModuleName Dashboard { }
 
             $oversizedPadding = 'x' * 70000
             $context = New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/control' `
@@ -1325,7 +1437,7 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
 
             $context.Response.StatusCode | Should -Be 413
             Should -Invoke Set-PusherDesiredState -ModuleName Dashboard -Times 0
-            Should -Invoke Stop-PusherProcesses -ModuleName Dashboard -Times 0
+            Should -Invoke Invoke-Cut -ModuleName Dashboard -Times 0
         }
     }
 
@@ -1748,6 +1860,276 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
         }
     }
 
+    # 261101-yrc: POST /api/youtube-reconnect restarts one channel's VPS YouTube reader.
+    # Invoke-SshCommand is mocked INSIDE YoutubeReconnect (the module that calls it), so
+    # these tests drive the real channel allow-list, ssh-settings check, cooldown and
+    # outcome mapping end to end and never spawn ssh.exe. Read-PusherConfig and
+    # Get-MonotonicSeconds are mocked at the Dashboard boundary, where the handler calls
+    # them; both read their values from script-scope variables so one test can change the
+    # configured host or the clock between two requests.
+    Context 'ApiYoutubeReconnect (POST /api/youtube-reconnect, 261101-yrc)' {
+
+        BeforeAll {
+            function New-YoutubeReconnectRequestContext {
+                param(
+                    [string] $BodyText = '{"channel":"lv"}',
+                    [hashtable] $Headers = @{ Origin = 'http://localhost:8787' }
+                )
+                return New-FakeDashboardContext -HttpMethod 'POST' -Path '/api/youtube-reconnect' -Headers $Headers `
+                    -BodyBytes ([System.Text.Encoding]::UTF8.GetBytes($BodyText))
+            }
+        }
+
+        BeforeEach {
+            $script:youtubeReconnectConfiguredHost = 'vps.example.com'
+            $script:youtubeReconnectNowSeconds = 1000.0
+
+            Mock Read-PusherConfig -ModuleName Dashboard {
+                return [pscustomobject]@{
+                    ProbeVpsSshHost    = $script:youtubeReconnectConfiguredHost
+                    ProbeVpsSshUser    = 'church'
+                    ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'
+                    ProbeVpsSshPort    = 2222
+                }
+            }
+            Mock Get-MonotonicSeconds -ModuleName Dashboard { return $script:youtubeReconnectNowSeconds }
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                [pscustomobject]@{ TimedOut = $false; ExitCode = 0; OutputLines = @('active'); Detail = $null }
+            }
+        }
+
+        It 'Test yrc-1 (CSRF gate): a foreign Origin returns 403 and ssh.exe is never reached' {
+            $context = New-YoutubeReconnectRequestContext -Headers @{ Origin = 'http://evil.example.com' }
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 403
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+        }
+
+        It 'Test yrc-1b (CSRF gate): no Origin and no Sec-Fetch-Site returns 403 (fail closed)' {
+            $context = New-YoutubeReconnectRequestContext -Headers @{}
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 403
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+        }
+
+        It 'Test yrc-2: a body over the cap returns 413 and is never parsed' {
+            $oversizedPadding = 'x' * 70000
+            $context = New-YoutubeReconnectRequestContext -BodyText ('{"channel":"lv","padding":"' + $oversizedPadding + '"}')
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 413
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+        }
+
+        It 'Test yrc-3: <Description> returns 400 and ssh.exe is never reached' -ForEach @(
+            @{ Description = 'an unknown channel'; BodyText = '{"channel":"en"}' }
+            @{ Description = 'an upper-case channel'; BodyText = '{"channel":"LV"}' }
+            @{ Description = 'a shell-injection channel'; BodyText = '{"channel":"lv; reboot"}' }
+            @{ Description = 'a full unit name as the channel'; BodyText = '{"channel":"smooth-ingest-tcp.service"}' }
+            @{ Description = 'a missing channel'; BodyText = '{"action":"start"}' }
+            @{ Description = 'a null channel'; BodyText = '{"channel":null}' }
+            @{ Description = 'an array channel'; BodyText = '{"channel":["lv","ru"]}' }
+            @{ Description = 'malformed JSON'; BodyText = '{not-json' }
+            @{ Description = 'an empty body'; BodyText = '' }
+        ) {
+            $context = New-YoutubeReconnectRequestContext -BodyText $BodyText
+
+            { Invoke-DashboardRequestHandler @script:HandlerParams -Context $context } | Should -Not -Throw
+            $context.Response.StatusCode | Should -Be 400
+            (Get-FakeContextResponseBody -Context $context | ConvertFrom-Json).error | Should -Not -BeNullOrEmpty
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+        }
+
+        It 'Test yrc-4: a blank PROBE_VPS_SSH_HOST returns 503 naming that key, ssh.exe is never reached, and the cooldown is NOT consumed' {
+            $script:youtubeReconnectConfiguredHost = ''
+            $unconfiguredContext = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $unconfiguredContext
+
+            $unconfiguredContext.Response.StatusCode | Should -Be 503
+            $unconfiguredBody = Get-FakeContextResponseBody -Context $unconfiguredContext | ConvertFrom-Json
+            $unconfiguredBody.error | Should -Match 'PROBE_VPS_SSH_HOST'
+            $unconfiguredBody.error | Should -Not -Match 'PROBE_VPS_SSH_USER'
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+
+            # Same channel, same instant, now configured: a 503 never started the window.
+            $script:youtubeReconnectConfiguredHost = 'vps.example.com'
+            $configuredContext = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $configuredContext
+
+            $configuredContext.Response.StatusCode | Should -Be 200
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 1 -Exactly
+        }
+
+        It 'Test yrc-5: a second lv request 12 s after an accepted one returns 429 with secondsRemaining 18; ssh.exe ran once' {
+            $firstContext = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $firstContext
+            $firstContext.Response.StatusCode | Should -Be 200
+
+            $script:youtubeReconnectNowSeconds = 1012.0
+            $secondContext = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $secondContext
+
+            $secondContext.Response.StatusCode | Should -Be 429
+            $secondBody = Get-FakeContextResponseBody -Context $secondContext | ConvertFrom-Json
+            $secondBody.secondsRemaining | Should -Be 18
+            $secondBody.error | Should -Not -BeNullOrEmpty
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 1 -Exactly
+        }
+
+        It 'Test yrc-6: the channels are independent -- ru right after lv is accepted and restarts only the ru unit' {
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context (New-YoutubeReconnectRequestContext -BodyText '{"channel":"lv"}')
+            $ruContext = New-YoutubeReconnectRequestContext -BodyText '{"channel":"ru"}'
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $ruContext
+
+            $ruContext.Response.StatusCode | Should -Be 200
+            (Get-FakeContextResponseBody -Context $ruContext | ConvertFrom-Json).channel | Should -Be 'ru'
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 2 -Exactly
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 1 -Exactly -ParameterFilter {
+                $ArgumentList[-1] -eq 'systemctl restart smooth-youtube@ru.service && systemctl is-active smooth-youtube@ru.service'
+            }
+        }
+
+        It 'Test yrc-7 (D-06): a FAILED attempt still starts the cooldown -- the immediate retry is 429, ssh.exe ran once' {
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                [pscustomobject]@{ TimedOut = $true; ExitCode = $null; OutputLines = @(); Detail = $null }
+            }
+
+            $failedContext = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $failedContext
+            $failedContext.Response.StatusCode | Should -Be 502
+
+            $retryContext = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $retryContext
+            $retryContext.Response.StatusCode | Should -Be 429
+            # The earlier attempt FAILED, so the 429 must not claim a reconnect happened.
+            $retryError = (Get-FakeContextResponseBody -Context $retryContext | ConvertFrom-Json).error
+            $retryError | Should -Match 'already attempted'
+            $retryError | Should -Not -Match 'was reconnected'
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 1 -Exactly
+        }
+
+        It 'Test yrc-8: a non-zero ssh exit returns 502 with error and a detail naming the exit code' {
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                [pscustomobject]@{ TimedOut = $false; ExitCode = 3; OutputLines = @('failed'); Detail = $null }
+            }
+
+            $context = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 502
+            $body = Get-FakeContextResponseBody -Context $context | ConvertFrom-Json
+            $body.error | Should -Not -BeNullOrEmpty
+            $body.detail | Should -Match 'exit code 3'
+        }
+
+        It 'Test yrc-9: an ssh timeout returns 502 saying the restart may still complete' {
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                [pscustomobject]@{ TimedOut = $true; ExitCode = $null; OutputLines = @(); Detail = $null }
+            }
+
+            $context = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 502
+            (Get-FakeContextResponseBody -Context $context | ConvertFrom-Json).error | Should -Match 'may still complete'
+        }
+
+        It 'Test yrc-10: ssh.exe failing to start returns 502 naming ssh.exe' {
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                [pscustomobject]@{ TimedOut = $false; ExitCode = $null; OutputLines = @(); Detail = 'ssh probe failed to start: The system cannot find the file specified' }
+            }
+
+            $context = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 502
+            (Get-FakeContextResponseBody -Context $context | ConvertFrom-Json).error | Should -Match 'ssh\.exe'
+        }
+
+        It 'Test yrc-11: success returns 200 {success:true, channel:lv, unitState:active} after exactly one ssh call carrying the lv literal' {
+            $context = New-YoutubeReconnectRequestContext
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 200
+            $context.Response.ContentType | Should -Be 'application/json'
+            $body = Get-FakeContextResponseBody -Context $context | ConvertFrom-Json
+            $body.success | Should -BeTrue
+            $body.channel | Should -Be 'lv'
+            $body.unitState | Should -Be 'active'
+
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 1 -Exactly -ParameterFilter {
+                ($ArgumentList[-1] -eq 'systemctl restart smooth-youtube@lv.service && systemctl is-active smooth-youtube@lv.service') -and
+                ([array]::IndexOf($ArgumentList, '--') -lt [array]::IndexOf($ArgumentList, 'church@vps.example.com')) -and
+                ($HardTimeoutMilliseconds -eq 15000)
+            }
+        }
+
+        It 'Test yrc-12 (D-09): logs Warning BEFORE the ssh call and Info after it on success; no line carries the host, user or key path' {
+            $script:youtubeReconnectEvents = [System.Collections.Generic.List[string]]::new()
+            Mock Write-Log -ModuleName Dashboard { $script:youtubeReconnectEvents.Add("$($Level)|$($Message)") }
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                $script:youtubeReconnectEvents.Add('ssh')
+                [pscustomobject]@{ TimedOut = $false; ExitCode = 0; OutputLines = @('active'); Detail = $null }
+            }
+
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context (New-YoutubeReconnectRequestContext)
+
+            $script:youtubeReconnectEvents.Count | Should -Be 3
+            $script:youtubeReconnectEvents[0] | Should -Match '^Warning\|.*YouTube reconnect requested channel=lv'
+            $script:youtubeReconnectEvents[1] | Should -Be 'ssh'
+            $script:youtubeReconnectEvents[2] | Should -Match '^Info\|.*channel=lv'
+            foreach ($loggedEvent in $script:youtubeReconnectEvents) {
+                $loggedEvent | Should -Not -Match 'vps\.example\.com'
+                $loggedEvent | Should -Not -Match 'church'
+                $loggedEvent | Should -Not -Match 'id_ed25519'
+            }
+        }
+
+        It 'Test yrc-13 (D-09): a failure logs at Error naming the channel, never the host, user or key path' {
+            Mock Write-Log -ModuleName Dashboard { }
+            Mock Invoke-SshCommand -ModuleName YoutubeReconnect {
+                [pscustomobject]@{ TimedOut = $false; ExitCode = 255; OutputLines = @(); Detail = $null }
+            }
+
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context (New-YoutubeReconnectRequestContext -BodyText '{"channel":"ru"}')
+
+            Should -Invoke Write-Log -ModuleName Dashboard -Times 1 -Exactly -ParameterFilter {
+                $Level -eq 'Error' -and $Message -match 'channel=ru' -and
+                $Message -notmatch 'vps\.example\.com' -and $Message -notmatch 'id_ed25519'
+            }
+            Should -Invoke Write-Log -ModuleName Dashboard -Times 0 -ParameterFilter { $Level -eq 'Info' }
+        }
+
+        It 'Test yrc-14 (D-02/D-04): request text beyond the channel selection never reaches ssh.exe' {
+            $context = New-YoutubeReconnectRequestContext -BodyText '{"channel":"ru","unit":"sshd.service","command":"reboot"}'
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 200
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 1 -Exactly -ParameterFilter {
+                (($ArgumentList -join ' ') -notmatch 'reboot') -and (($ArgumentList -join ' ') -notmatch 'sshd')
+            }
+        }
+
+        It 'Test yrc-15 (D-03 fault containment): an internal exception returns 500 and never escapes' {
+            Mock Read-PusherConfig -ModuleName Dashboard { throw 'simulated config read fault' }
+
+            $context = New-YoutubeReconnectRequestContext
+            { Invoke-DashboardRequestHandler @script:HandlerParams -Context $context } | Should -Not -Throw
+            $context.Response.StatusCode | Should -Be 500
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+        }
+
+        It 'Test yrc-16: GET /api/youtube-reconnect returns 405' {
+            $context = New-FakeDashboardContext -HttpMethod 'GET' -Path '/api/youtube-reconnect'
+            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
+
+            $context.Response.StatusCode | Should -Be 405
+            Should -Invoke Invoke-SshCommand -ModuleName YoutubeReconnect -Times 0
+        }
+    }
+
     Context 'MethodNotAllowed' {
 
         It 'DELETE /api/stats returns 405' {
@@ -1861,7 +2243,7 @@ Describe 'Dashboard listener lifecycle' -Tag 'Quick' {
         Import-Module $script:DashboardModulePath -Force
 
         . $script:CutScriptPath
-        Set-Item -Path 'function:global:Stop-PusherProcesses' -Value (Get-Item 'function:Stop-PusherProcesses').ScriptBlock
+        Set-Item -Path 'function:global:Invoke-Cut' -Value (Get-Item 'function:Invoke-Cut').ScriptBlock
 
         $script:ListenerTestRoot = Join-Path $TestDrive ([Guid]::NewGuid())
         New-Item -ItemType Directory -Path $script:ListenerTestRoot -Force | Out-Null

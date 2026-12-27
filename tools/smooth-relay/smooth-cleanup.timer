@@ -1,0 +1,31 @@
+[Unit]
+# Fires smooth-cleanup.service on a fixed cadence (A3, 12-04-PLAN.md flagged
+# assumption). OnUnitActiveSec instead of OnCalendar on purpose: this job's
+# per-tick duration varies with how many session files have accumulated
+# (more stat() calls when a backlog exists) -- OnUnitActiveSec's "N seconds
+# after the PREVIOUS run finished" semantic degrades gracefully under a
+# variable-duration tick, where OnCalendar's wall-clock alignment does not
+# account for run duration at all (12-RESEARCH.md Pattern 3). Deliberate,
+# documented deviation, not an oversight.
+#
+# Cadence = 2min: a reasoned middle of the CONTEXT-suggested 1-5min range --
+# frequent enough to notice a low-disk condition promptly (DISK-02 runtime
+# eviction), infrequent enough that a normal tick's stat-ing of the session
+# dir stays cheap. Not live-tuned against a real incident (12-RESEARCH.md
+# Assumption A2/Open Question 1); retune post-deploy if observed load
+# warrants it.
+#
+# Overlap safety needs no lock file here: systemd will not re-trigger this
+# timer's target service while a prior tick is still running (Pattern 4,
+# 12-RESEARCH.md) -- a long tick simply defers the next fire, it is never
+# run concurrently.
+Description=Periodic smooth-relay session-file cleanup tick (DISK-01/DISK-02)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=10s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

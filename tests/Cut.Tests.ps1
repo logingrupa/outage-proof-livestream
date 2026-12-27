@@ -46,10 +46,14 @@ Describe 'cut.ps1' -Tag 'Quick' {
         Import-Module $script:ControlFlagModulePath -Force
 
         . $script:CutScriptPath
+        Import-Module (Join-Path $PSScriptRoot '../lib/DeliveryStore.psm1')
 
         $script:CutTestRoot = Join-Path $TestDrive ([Guid]::NewGuid())
         New-Item -ItemType Directory -Path $script:CutTestRoot -Force | Out-Null
         $script:ControlFilePath = Join-Path $script:CutTestRoot 'control.json'
+        # The flag-before-kill contract below is the older transports'; Skip to live has its
+        # own context.
+        [System.IO.File]::WriteAllText((Join-Path $script:CutTestRoot '.env'), "RELAY_PROTOCOL=tcp`n")
     }
 
     AfterEach {
@@ -122,6 +126,64 @@ Describe 'cut.ps1' -Tag 'Quick' {
             Mock Stop-PusherProcesses { return 1 }
 
             Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Should -Be 0
+        }
+    }
+
+    Context 'Skip to live (RELAY_PROTOCOL=confirmed)' {
+
+        BeforeEach {
+            [System.IO.File]::WriteAllText((Join-Path $script:CutTestRoot '.env'), "RELAY_PROTOCOL=confirmed`n")
+            $script:StateDirectory = Join-Path $script:CutTestRoot 'state'
+            $recordingPath = Join-Path $script:CutTestRoot 'recording-001.ts'
+            [System.IO.File]::WriteAllBytes($recordingPath, [byte[]]::new(3760))
+            $deliveryState = Read-DeliveryState -StateDirectory $script:StateDirectory
+            Add-DeliverySegment -DeliveryState $deliveryState -RecordingFilePath $recordingPath | Out-Null
+            Save-DeliveryState -StateDirectory $script:StateDirectory -DeliveryState $deliveryState
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
+        }
+
+        It 'has written the request before the kill, and the flag never says stopped' {
+            Mock Stop-PusherProcesses {
+                $script:requestAtKillTime = Test-DeliveryMarker -StateDirectory $script:StateDirectory -Kind SkipToLive
+                $script:flagAtKillTime = Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath
+                return 1
+            }
+
+            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Should -Be 0
+
+            $script:requestAtKillTime | Should -BeTrue
+            $script:flagAtKillTime | Should -BeExactly 'streaming'
+            Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'streaming'
+            Test-DeliveryMarker -StateDirectory $script:StateDirectory -Kind SkipToLive | Should -BeTrue
+        }
+
+        It 'leaves the pusher''s own state file alone, even while that file is locked' {
+            Mock Stop-PusherProcesses { return 1 }
+            $statePath = Join-Path $script:StateDirectory 'delivery.json'
+            $lock = [System.IO.File]::Open($statePath, 'Open', 'Read', 'None')
+            try {
+                Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Should -Be 0
+            } finally {
+                $lock.Dispose()
+            }
+
+            Test-DeliveryMarker -StateDirectory $script:StateDirectory -Kind SkipToLive | Should -BeTrue
+            (Read-DeliveryState -StateDirectory $script:StateDirectory).Segments.Count | Should -Be 1
+        }
+
+        It 'keeps streaming and withdraws the request when <Name>' -ForEach @(
+            @{ Name = 'the kill throws'; Kill = { throw 'simulated' }; IsHeld = $false }
+            @{ Name = 'the pusher survives the kill'; Kill = { 0 }; IsHeld = $true }
+        ) {
+            Mock Stop-PusherProcesses $Kill
+            $isMutexHeld = $IsHeld
+            Mock Test-SingleInstanceMutexHeld { $isMutexHeld }
+            Mock Start-Sleep { }
+
+            { Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot } | Should -Throw
+
+            Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'streaming'
+            Test-DeliveryMarker -StateDirectory $script:StateDirectory -Kind SkipToLive | Should -BeFalse
         }
     }
 

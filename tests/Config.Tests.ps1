@@ -139,7 +139,7 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
         $config.RelayPort | Should -BeOfType [int]
     }
 
-    It 'defaults RelayProtocol to tcp and SendCeilingBytesPerSecond to 0 when absent from .env (public-release default, 260818-fs1)' {
+    It 'defaults RelayProtocol to tcp (what an older .env without the line means) and SendCeilingBytesPerSecond to 0 when absent from .env' {
         $missingPath = Join-Path $TestDrive 'does-not-exist.env'
 
         $config = Read-PusherConfig -Path $missingPath
@@ -160,7 +160,7 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
         $config.SendCeilingBytesPerSecond | Should -BeOfType [long]
     }
 
-    It 'reads an explicit RELAY_PROTOCOL=srt override from .env even though the default is now tcp (260818-fs1)' {
+    It 'reads an explicit RELAY_PROTOCOL=srt override from .env even though it is not the default' {
         $envPath = Join-Path $TestDrive '.env'
         [System.IO.File]::WriteAllText($envPath, "RELAY_PROTOCOL=srt`n")
 
@@ -264,6 +264,35 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
 
         $config.VpsRoutePrefix | Should -Be '203.0.113.10/32'
         $config.VpsRouteNextHop | Should -Be '192.0.2.1'
+    }
+
+    It 'defaults TunnelVpsHost, TunnelVpsUser and TunnelSshIdentityFile to the empty string when all are absent from .env (261206-kkm D-02)' {
+        $missingPath = Join-Path $TestDrive 'does-not-exist.env'
+
+        $config = Read-PusherConfig -Path $missingPath
+
+        $config.TunnelVpsHost | Should -Be ''
+        $config.TunnelVpsUser | Should -Be ''
+        $config.TunnelSshIdentityFile | Should -Be ''
+    }
+
+    It 'reads TUNNEL_INTERFACE_ALIAS verbatim, blank when absent' {
+        $envPath = Join-Path $TestDrive 'interface-alias.env'
+        [System.IO.File]::WriteAllText($envPath, "TUNNEL_INTERFACE_ALIAS=Ethernet 2`n")
+
+        (Read-PusherConfig -Path $envPath).TunnelInterfaceAlias | Should -BeExactly 'Ethernet 2'
+        (Read-PusherConfig -Path (Join-Path $TestDrive 'does-not-exist.env')).TunnelInterfaceAlias | Should -BeExactly ''
+    }
+
+    It 'coerces explicit TUNNEL_VPS_HOST/TUNNEL_VPS_USER/TUNNEL_SSH_IDENTITY_FILE values from .env verbatim (261206-kkm D-02)' {
+        $envPath = Join-Path $TestDrive '.env'
+        [System.IO.File]::WriteAllText($envPath, "TUNNEL_VPS_HOST=203.0.113.20`nTUNNEL_VPS_USER=relay`nTUNNEL_SSH_IDENTITY_FILE=C:\keys\tunnel_ed25519`n")
+
+        $config = Read-PusherConfig -Path $envPath
+
+        $config.TunnelVpsHost | Should -Be '203.0.113.20'
+        $config.TunnelVpsUser | Should -Be 'relay'
+        $config.TunnelSshIdentityFile | Should -Be 'C:\keys\tunnel_ed25519'
     }
 
     It 'defaults the Tier 1 sender SRT knobs to omit values when absent from .env (debug/srt-throughput-degraded-today.md)' {
@@ -523,8 +552,8 @@ Describe 'Test-PusherConfig' -Tag 'Quick' {
         }
     }
 
-    It 'returns a problem naming RELAY_PROTOCOL for an unsupported protocol value, and accepts srt/tcp' {
-        foreach ($protocol in @('srt', 'tcp')) {
+    It 'returns a problem naming RELAY_PROTOCOL for an unsupported protocol value, and accepts confirmed/tcp/srt' {
+        foreach ($protocol in @('confirmed', 'tcp', 'srt')) {
             $config = [pscustomobject]@{
                 RelayHost           = '127.0.0.1'
                 RelayPort           = 8890

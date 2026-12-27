@@ -1,0 +1,28 @@
+[Unit]
+# Stage 1 of the VPS relay: smooth-receiver.py appends the uploaded recording to one file per
+# segment and confirms the durable byte count. The unit name is
+# older than the program: keeping it makes two owners of the port impossible and leaves the
+# dashboard probe unchanged.
+Description=Stage 1 ingest -- confirmed upload receiver on loopback, behind the ssh -L tunnel
+After=network-online.target
+Wants=network-online.target
+# Never give up restarting. Belongs in [Unit]; systemd ignores it in [Service].
+StartLimitIntervalSec=0
+
+[Service]
+# READY=1 is sent once the port is bound.
+Type=notify
+EnvironmentFile=/etc/smooth-relay/env
+ExecStart=/usr/bin/python3 -I /opt/smooth-relay/smooth-receiver.py
+Restart=always
+RestartSec=1
+# A stop may hit a blocked fsync. Killing the receiver loses nothing: the PC sends every
+# unconfirmed byte again.
+TimeoutStopSec=5
+# The receiver reports in every second. The limit stays above the 20-30 s disk stalls seen on this
+# VPS (2026-11-15), which a restart would not cure.
+WatchdogSec=60
+WatchdogSignal=SIGKILL
+
+[Install]
+WantedBy=multi-user.target

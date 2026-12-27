@@ -29,75 +29,6 @@ BeforeAll {
     $script:ControlFlagModulePath = Join-Path $script:RepoRootPath 'lib/ControlFlag.psm1'
     $script:StatsStoreModulePath  = Join-Path $script:RepoRootPath 'lib/StatsStore.psm1'
     $script:TestHelpersModulePath = Join-Path $PSScriptRoot 'TestHelpers.psm1'
-
-    function Start-TestPusherProcess {
-        param([Parameter(Mandatory)] [string] $PusherScriptPath)
-
-        $stdoutPath = [System.IO.Path]::GetTempFileName()
-        $stderrPath = [System.IO.Path]::GetTempFileName()
-        $processHandle = Start-Process -FilePath 'pwsh' `
-            -ArgumentList @('-NoProfile', '-File', $PusherScriptPath) `
-            -WorkingDirectory $script:RepoRootPath -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-
-        return @{ Process = $processHandle; StdOutPath = $stdoutPath; StdErrPath = $stderrPath }
-    }
-
-    function Wait-ForFileToExist {
-        param([Parameter(Mandatory)] [string] $Path, [int] $TimeoutMilliseconds = 15000)
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            if (Test-Path -LiteralPath $Path) { return $true }
-            Start-Sleep -Milliseconds 100
-        }
-        return $false
-    }
-
-    function Wait-ForFileLength {
-        param(
-            [Parameter(Mandatory)] [string] $Path,
-            [Parameter(Mandatory)] [long] $MinimumLength,
-            [int] $TimeoutMilliseconds = 20000
-        )
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            $currentLength = (Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue).Length
-            if ($currentLength -and $currentLength -ge $MinimumLength) { return $true }
-            Start-Sleep -Milliseconds 100
-        }
-        return $false
-    }
-
-    function Wait-ForCondition {
-        param([Parameter(Mandatory)] [scriptblock] $Condition, [int] $TimeoutMilliseconds = 20000)
-        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-        while ([DateTime]::UtcNow -lt $deadline) {
-            if (& $Condition) { return $true }
-            Start-Sleep -Milliseconds 150
-        }
-        return $false
-    }
-
-    function Stop-ProcessTree {
-        <#
-        .SYNOPSIS
-        Kills ProcessId and its ENTIRE descendant tree (taskkill /T), not just the one
-        PID. The stand-in "ffmpeg" fixture in this file is a .cmd wrapper (cmd.exe)
-        that launches a pwsh child (standin.ps1) -- Stop-Process/Process.Kill() only
-        ever terminates the single PID it is given, so killing just the pusher (or just
-        the immediate ffmpeg-handle process, which IS the cmd.exe host) leaves the
-        grandchild pwsh stand-in running, still holding an open handle on its received
-        file. That orphan is what made Pester's own TestDrive cleanup fail with "file in
-        use" after this file's tests. A plain per-PID kill is not sufficient here.
-        #>
-        param([Parameter(Mandatory)] [int] $ProcessId)
-
-        try {
-            & taskkill.exe /PID $ProcessId /T /F 2>&1 | Out-Null
-        } catch {
-            # Best-effort cleanup only -- never fail a test on a cleanup-path error.
-        }
-    }
 }
 
 Describe 'Front A: pusher holds ONE SRT session through transient backpressure (260718-j58)' -Tag 'Integration' {
@@ -137,44 +68,44 @@ Describe 'Front A: pusher holds ONE SRT session through transient backpressure (
         $statsPath     = Join-Path $testWorkDirectory 'stats.json'
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 20 -VideoSize '320x240' -FrameRate 25 | Out-Null
 
-        # The stand-in never drains for 6s (long enough to exceed the 300ms tuned
-        # watchdog several times over, genuinely stalling multiple polls), then drains
-        # continuously -- well BELOW the 20s tuned stall tolerance below, so the pusher
-        # must never escalate to a reconnect.
+        # The stand-in does not drain until this test says so, well inside the tuned stall
+        # tolerance below, so the pusher must never escalate to a reconnect.
+        $releaseFilePath = Join-Path $testWorkDirectory 'release'
         $standin = New-StdinStallStandinFfmpeg -ScratchDirectory (Join-Path $testWorkDirectory 'standin') `
-            -ReceivedFilePath $receivedPath -InitialStallSeconds 6
+            -ReceivedFilePath $receivedPath -ReleaseFilePath $releaseFilePath
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
 
-        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath `
-            -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 40
+        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
 
         $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RecordingFilenameGlob 'recording-*.ts' `
             -RelayPort 19999 -StateFilePath $statePath -ControlFilePath $controlPath -ObsLivenessOverrideLiteral '{ $true }' `
-            -FfmpegPath $standin.WrapperPath -WatchdogTimeoutMilliseconds 300 -SrtStallToleranceSeconds 20
+            -FfmpegPath $standin.WrapperPath -WatchdogTimeoutMilliseconds 300 -SrtStallToleranceSeconds 60
 
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 500
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 60000) | Should -BeTrue
-
-            # While the stand-in is deliberately not draining, the process must stay
-            # alive and streaming (no restart) -- confirmed by reading stats.json
-            # directly rather than trusting a possibly-stale offset file.
-            Start-Sleep -Seconds 3
-            $pusherHandle.Process.HasExited | Should -BeFalse -Because 'holding a transient stall must never exit the pusher'
-
-            $statsDuringStall = Read-PusherStats -StatsFilePath $statsPath
-            if ($null -ne $statsDuringStall) {
-                $statsDuringStall.cumulativeReconnectCount | Should -Be 0 -Because 'a transient stall below tolerance must never reconnect'
+            # The stall is real once the pusher reports it. Then it must hold: the same session,
+            # no reconnect, and the offset frozen at the last accepted byte.
+            Wait-ForPusherLog -Pusher $pusherHandle -Pattern 'SRT send buffer backpressure -- holding the session'
+            $lastEpochSecondsBeforeStall = (Read-PusherStats -StatsFilePath $statsPath).updatedEpochSeconds
+            Wait-ForPusher -Pusher $pusherHandle -What 'stats published during the stall' -Condition {
+                $stats = Read-PusherStats -StatsFilePath $statsPath
+                $stats -and $stats.updatedEpochSeconds -gt $lastEpochSecondsBeforeStall
             }
+            $statsAtStallStart = Read-PusherStats -StatsFilePath $statsPath
+            Wait-ForPusher -Pusher $pusherHandle -What 'the pusher holds the stalled session for 3 s' -Condition {
+                $stats = Read-PusherStats -StatsFilePath $statsPath
+                $stats -and ($stats.updatedEpochSeconds - $statsAtStallStart.updatedEpochSeconds) -ge 3
+            }
+            $statsDuringStall = Read-PusherStats -StatsFilePath $statsPath
+            $statsDuringStall.cumulativeReconnectCount | Should -Be 0 -Because 'a transient stall below tolerance must never reconnect'
+            $statsDuringStall.offsetBytes | Should -Be $statsAtStallStart.offsetBytes -Because 'bytes the peer has not accepted must never count as sent (D-04)'
 
-            # Once the stand-in starts draining (after its 6s stall), bytes must start
-            # flowing and accumulate in the received file.
-            (Wait-ForFileLength -Path $receivedPath -MinimumLength 18800 -TimeoutMilliseconds 60000) |
-                Should -BeTrue -Because 'once the transient stall clears the SAME held session must resume sending'
+            New-Item -ItemType File -Path $releaseFilePath | Out-Null
+            Wait-ForPusherLog -Pusher $pusherHandle -Pattern 'Held SRT session resumed'
+            Wait-ForPusher -Pusher $pusherHandle -What 'the held session delivers' -Condition { (Get-FileLength $receivedPath) -gt 18800 }
 
             $statsAfterResume = Read-PusherStats -StatsFilePath $statsPath
             $statsAfterResume | Should -Not -BeNullOrEmpty
@@ -187,12 +118,8 @@ Describe 'Front A: pusher holds ONE SRT session through transient backpressure (
             Test-ByteRangeEquality -SourcePath $recordingPath -ReceivedPath $receivedPath -StartOffset 0 -Length $compareLength |
                 Should -BeTrue -Because 'a held-then-resumed session must deliver byte-exact, in-order data -- no skip, no reorder'
         } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-ProcessTree -ProcessId $pusherHandle.Process.Id
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
         }
     }
 
@@ -211,33 +138,30 @@ Describe 'Front A: pusher holds ONE SRT session through transient backpressure (
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 20 -VideoSize '320x240' -FrameRate 25 | Out-Null
 
         # Attempt 1 (the initial ffmpeg launch) NEVER drains -- simulating a genuinely
-        # dead/stuck peer. Attempt 2 (the reconnect Front A must perform once the tiny
-        # 2s tolerance is exceeded) drains immediately, so the pusher can be observed
-        # recovering cleanly after exactly one reconnect.
+        # dead/stuck peer. Attempt 2 (the reconnect Front A must perform once the
+        # 10s tolerance is exceeded) drains as soon as its pwsh has started, so the pusher can
+        # be observed recovering cleanly after exactly one reconnect. The tolerance has to be
+        # longer than that start: with 2s a loaded machine turned it into a second stall and a
+        # second, legitimate reconnect.
         $standin = New-StdinStallStandinFfmpeg -ScratchDirectory (Join-Path $testWorkDirectory 'standin') `
             -ReceivedFilePath $receivedPath -AttemptCounterFilePath $attemptCounterPath -StallForeverOnAttempts @(1)
 
         Set-PusherDesiredState -ControlFilePath $controlPath -DesiredState 'streaming'
 
-        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath `
-            -IntervalMilliseconds 300 -ChunkSizeBytes 18800 -TotalDurationSeconds 40
+        $writer = Start-ValidMpegtsGrowthWriter -SamplePath $samplePath -TargetFilePath $recordingPath
 
         $testPusherPath = New-TestTunedPusherCopy -RecordingFilePath $recordingPath -RecordingFilenameGlob 'recording-*.ts' `
             -RelayPort 19998 -StateFilePath $statePath -ControlFilePath $controlPath -ObsLivenessOverrideLiteral '{ $true }' `
-            -FfmpegPath $standin.WrapperPath -WatchdogTimeoutMilliseconds 300 -SrtStallToleranceSeconds 2 `
+            -FfmpegPath $standin.WrapperPath -WatchdogTimeoutMilliseconds 300 -SrtStallToleranceSeconds 10 `
             -BackoffBaseMilliseconds 100 -BackoffCeilingMilliseconds 500
 
         $pusherHandle = $null
         try {
-            Start-Sleep -Milliseconds 500
             $pusherHandle = Start-TestPusherProcess -PusherScriptPath $testPusherPath
 
-            (Wait-ForFileToExist -Path $statePath -TimeoutMilliseconds 60000) | Should -BeTrue
-
             # The tolerance-exceeded escalation must reconnect to a fresh ffmpeg instance
-            # (attempt 2), which drains immediately -- bytes must start flowing.
-            (Wait-ForFileLength -Path $receivedPath -MinimumLength 18800 -TimeoutMilliseconds 30000) |
-                Should -BeTrue -Because 'the bounded stall ceiling must eventually escalate to a reconnect and resume sending'
+            # (attempt 2), which drains -- bytes must start flowing.
+            Wait-ForPusher -Pusher $pusherHandle -What 'the reconnected session delivers' -Condition { (Get-FileLength $receivedPath) -gt 18800 }
 
             $stats = Read-PusherStats -StatsFilePath $statsPath
             $stats | Should -Not -BeNullOrEmpty
@@ -250,12 +174,8 @@ Describe 'Front A: pusher holds ONE SRT session through transient backpressure (
             Test-ByteRangeEquality -SourcePath $recordingPath -ReceivedPath $receivedPath -StartOffset 0 -Length $compareLength |
                 Should -BeTrue -Because 'the reconnect must resume byte-exact from the persisted offset (D-05 margin only) -- no permanent gap'
         } finally {
-            if ($pusherHandle -and -not $pusherHandle.Process.HasExited) {
-                Stop-ProcessTree -ProcessId $pusherHandle.Process.Id
-                $pusherHandle.Process.WaitForExit(5000) | Out-Null
-            }
+            Remove-TestPusher -Pusher $pusherHandle -PusherScriptPath $testPusherPath
             Stop-ValidMpegtsGrowthWriter -Writer $writer
-            Remove-Item -LiteralPath $testPusherPath -Force -ErrorAction SilentlyContinue
         }
     }
 }

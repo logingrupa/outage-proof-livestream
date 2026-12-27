@@ -36,7 +36,7 @@
 # writer is not worth risking for tidiness. Logged as known DRY debt in
 # 05-CONTEXT.md's Deferred Ideas.
 #
-# Exports: Save-PusherStats, Read-PusherStats
+# Exports: Save-PusherStats, Read-PusherStats, Get-LastPublishedRecordingFile
 
 Set-StrictMode -Version Latest
 
@@ -84,6 +84,8 @@ function Save-PusherStats {
                                      SessionDurationSeconds can be derived on the
                                      dashboard side; $null before a session has
                                      started, never a fabricated 0 (D-13)
+      delivery                      object or $null  RELAY_PROTOCOL=confirmed only; the
+                                     shape is in docs/confirmed-delivery-plan.md
 
     StaleWithinSeconds (default 3.0) is the writer's own declared staleness deadline
     (D-06) -- 05-06 passes a widened value before a backoff sleep so the dashboard
@@ -107,9 +109,10 @@ function Save-PusherStats {
         [double] $StaleWithinSeconds = 3.0,
         [Nullable[double]] $LastSuccessfulSendEpochSeconds = $null,
         [Nullable[double]] $SessionStartEpochSeconds = $null,
-        # RELAY_PROTOCOL the session was started with ('srt'|'tcp', 2026-07-26) -- static per
+        # RELAY_PROTOCOL the session was started with ('confirmed'|'tcp'|'srt') -- static per
         # pusher process, published so the operator can SEE which transport is live.
-        [string] $RelayProtocol = 'srt'
+        [string] $RelayProtocol = 'srt',
+        [AllowNull()] [System.Collections.IDictionary] $Delivery = $null
     )
 
     $absoluteStatsFilePath = [System.IO.Path]::GetFullPath($StatsFilePath)
@@ -140,8 +143,9 @@ function Save-PusherStats {
         lastSuccessfulSendEpochSeconds = $LastSuccessfulSendEpochSeconds
         sessionStartEpochSeconds = $SessionStartEpochSeconds
         relayProtocol            = $RelayProtocol
+        delivery                 = $Delivery
     }
-    $payload = $payloadObject | ConvertTo-Json -Compress
+    $payload = $payloadObject | ConvertTo-Json -Depth 5 -Compress
 
     $temporaryPath = Join-Path $stateDirectory ("stats.{0}.tmp" -f [Guid]::NewGuid())
     [System.IO.File]::WriteAllText($temporaryPath, $payload)
@@ -209,4 +213,22 @@ function Read-PusherStats {
     }
 }
 
-Export-ModuleMember -Function Save-PusherStats, Read-PusherStats
+function Get-LastPublishedRecordingFile {
+    <#
+    .SYNOPSIS
+    The recording file named in the last stats, or $null when there is none or the file is
+    gone. Never throws, never logs.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.IO.FileInfo])]
+    param(
+        [Parameter(Mandatory)] [string] $StatsFilePath
+    )
+
+    $stats = Read-PusherStats -StatsFilePath $StatsFilePath
+    if ($null -eq $stats -or -not $stats.PSObject.Properties['recordingFilePath']) { return $null }
+    if ([string]::IsNullOrWhiteSpace($stats.recordingFilePath)) { return $null }
+    return Get-Item -LiteralPath $stats.recordingFilePath -ErrorAction SilentlyContinue
+}
+
+Export-ModuleMember -Function Save-PusherStats, Read-PusherStats, Get-LastPublishedRecordingFile

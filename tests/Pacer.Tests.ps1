@@ -195,6 +195,43 @@ Describe 'Pacer' -Tag 'Quick' {
             $window.SmoothedBytesPerSecond | Should -Be 1000000
         }
 
+        It 'reports the real rate within seconds, whatever the first polls saw: <Name>' -TestCases @(
+            @{ Name = 'no growth between the first two polls'; FlushPhaseSeconds = 0.0; IdleSeconds = 0 }
+            @{ Name = 'a flush between the first two polls'; FlushPhaseSeconds = 0.3; IdleSeconds = 0 }
+            @{ Name = 'two minutes without growth before the first byte'; FlushPhaseSeconds = 0.0; IdleSeconds = 120 }
+        ) {
+            param($FlushPhaseSeconds, $IdleSeconds)
+
+            # A recorder that flushes every 0.4 s, polled every 0.25 s: about half of all
+            # starts see no growth between their first two polls. Seeding the 30 s average
+            # with that zero gave a rate near 0, so the pusher believed it was minutes behind
+            # and capped its own send rate below the recording's rate for half a minute.
+            $recordBytesPerSecond = 3200000
+            $flushSeconds = 0.4
+            $window = @()
+            $rateAfterFiveSeconds = [System.Collections.Generic.List[double]]::new()
+            for ($timestamp = 0.0; $timestamp -le ($IdleSeconds + 15); $timestamp += 0.25) {
+                $recordingSeconds = [Math]::Max(0.0, $timestamp - $IdleSeconds + $FlushPhaseSeconds)
+                $bytesTotal = [long] ([Math]::Floor($recordingSeconds / $flushSeconds) * $flushSeconds * $recordBytesPerSecond)
+                $window = Update-GrowthRateWindow -Window $window -BytesTotal $bytesTotal -TimestampEpochSeconds $timestamp -SmoothingSeconds 30
+                if ($timestamp -ge ($IdleSeconds + 5)) { $rateAfterFiveSeconds.Add($window.SmoothedBytesPerSecond) }
+            }
+
+            $rates = $rateAfterFiveSeconds | Measure-Object -Minimum -Maximum
+            $rates.Minimum | Should -BeGreaterThan ($recordBytesPerSecond * 0.85)
+            $rates.Maximum | Should -BeLessThan ($recordBytesPerSecond * 1.15)
+        }
+
+        It 'never caps catch-up below the recording rate once the recording has grown' {
+            $window = @()
+            foreach ($sample in @(@(0.0, 0), @(0.15, 0), @(0.3, 18800))) {
+                $window = Update-GrowthRateWindow -Window $window -BytesTotal $sample[1] -TimestampEpochSeconds $sample[0] -SmoothingSeconds 30
+            }
+
+            Get-CatchUpSendCeiling -CatchUpMultiplier 1.5 -ObservedBytesPerSecond $window.SmoothedBytesPerSecond -ColdStartCeilingBytesPerSecond 3500000 |
+                Should -BeGreaterThan (18800 / 0.3)
+        }
+
         It 'computes SmoothedBytesPerSecond = alpha*instantRate + (1-alpha)*priorSmoothed for a fixed tau/dt (EWMA math)' {
             $smoothingTauSeconds = 30.0
             $deltaSeconds = 0.25
@@ -529,5 +566,18 @@ Describe 'Live dial repoll-and-apply full pipeline (DIAL-01, Config.psm1 -> Pace
         } finally {
             $lockedStream.Close()
         }
+    }
+}
+
+Describe 'Get-NextPacedSendTime' -Tag 'Quick' {
+
+    BeforeAll { Import-Module (Join-Path $PSScriptRoot '../lib/Pacer.psm1') -Force }
+
+    It 'adds the time the chunk may take to the schedule, not to the clock' {
+        Get-NextPacedSendTime -ScheduledEpochSeconds 99.5 -NowEpochSeconds 100 -ChunkSizeBytes 1000 -CeilingBytesPerSecond 500 | Should -Be 101.5
+    }
+
+    It 'restarts at now after a pause, so an outage never becomes a burst' {
+        Get-NextPacedSendTime -ScheduledEpochSeconds 40 -NowEpochSeconds 100 -ChunkSizeBytes 1000 -CeilingBytesPerSecond 500 | Should -Be 102
     }
 }

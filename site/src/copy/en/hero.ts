@@ -10,11 +10,11 @@ export const hero: HeroCopy = {
     label: 'Get it running',
     href: '#quickstart',
   },
-  ctaMicrocopy: 'Two short setups below -- one on the church PC, one on your relay. No bonded WAN or special router required.',
+  ctaMicrocopy: 'Two setups below: one on the church PC, one on your relay. No bonded WAN or special router required.',
   secondaryCallToAction: {
     label: 'View source',
     href: 'https://github.com/logingrupa/outage-proof-livestream',
   },
   screenshotCaption:
-    'Our own dashboard during a real Sunday service, moments after the upload path failed: the backlog is draining and the stream is closing the gap by itself. Hover, tap or focus a dot to read what it shows.',
+    'The dashboard in a test run on one PC, with a generated test picture and the line cut on purpose. The connection is back and the missed part is being sent. Hover, tap or focus a dot to read what it shows.',
 }

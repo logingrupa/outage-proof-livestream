@@ -35,7 +35,8 @@ function Get-NextBackoffDelayMilliseconds {
         [double] $RandomValue = (Get-Random -Minimum 0.0 -Maximum 1.0)
     )
 
-    $cap = [Math]::Min($CeilingMilliseconds, $BaseMilliseconds * [Math]::Pow(2, $AttemptNumber))
+    # [double], or PowerShell picks Min(int, int) and overflows from attempt 22 on.
+    $cap = [Math]::Min([double] $CeilingMilliseconds, $BaseMilliseconds * [Math]::Pow(2, $AttemptNumber))
     return [int]($cap * $RandomValue)
 }
 

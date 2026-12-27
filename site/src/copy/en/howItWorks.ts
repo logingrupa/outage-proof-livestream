@@ -5,8 +5,9 @@ export const howItWorks: HowItWorksCopy = {
   lead: 'No cloud, no queue, no magic -- just a file that never stops growing.',
   paragraphs: [
     'OBS writes the service to a local .ts file and never talks to the network itself. A small pusher service tails that growing file and sends it on to your relay.',
-    'If the connection drops, the pusher does not lose its place. It resumes from the exact byte offset it left off at, and sends faster than realtime until it has caught back up -- so the YouTube DVR stays gapless even after a multi-minute outage.',
-    'Nothing is ever skipped, and nothing is ever reordered. The pusher reads the file strictly in consecutive byte order, which is what makes the output gapless in the first place.',
+    'The relay confirms every byte once it is stored on its own disk, and only confirmed bytes count as sent. After a dropped connection the relay says how much it has, and the pusher continues from that byte, faster than realtime, until it has caught up.',
+    'The relay holds about four minutes of video before YouTube starts. While that buffer lasts, viewers do not notice an outage. If the outage is longer, YouTube freezes and then continues from where it stopped.',
+    'Nothing is ever skipped, and nothing is ever reordered. The pusher reads the file in consecutive byte order, and the relay stores it as an identical copy.',
   ],
   flowNodes: [
     {
@@ -24,25 +25,25 @@ export const howItWorks: HowItWorksCopy = {
     {
       id: 'pusher',
       label: 'pusher',
-      description: 'Tails the file from the exact byte it left off at.',
+      description: 'Reads the file from the first byte the relay does not have yet.',
       emphasised: false,
     },
     {
       id: 'transport',
-      label: 'tcp or srt',
-      description: 'Carries the bytes to the relay over the network.',
+      label: 'ssh tunnel',
+      description: 'Carries the bytes to the relay, and the confirmations back.',
       emphasised: false,
     },
     {
       id: 'relay',
       label: 'relay VPS',
-      description: 'Receives the stream and fans it out.',
+      description: 'Stores the recording, confirms it, and feeds YouTube about four minutes later.',
       emphasised: false,
     },
     {
       id: 'youtube',
       label: 'YouTube',
-      description: 'Your viewers watch here, gap-free.',
+      description: 'One to four channels. Your viewers watch here.',
       emphasised: false,
     },
   ],

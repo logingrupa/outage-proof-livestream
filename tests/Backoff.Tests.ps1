@@ -31,6 +31,10 @@ Describe 'Backoff' -Tag 'Quick' {
             Get-NextBackoffDelayMilliseconds -AttemptNumber 20 -RandomValue 1.0 -BaseMilliseconds 1000 -CeilingMilliseconds 30000 | Should -Be 30000
         }
 
+        It 'still returns the ceiling after a long outage (attempt <_>)' -ForEach @(21, 22, 500, 5000) {
+            Get-NextBackoffDelayMilliseconds -AttemptNumber $_ -RandomValue 1.0 -BaseMilliseconds 1000 -CeilingMilliseconds 5000 | Should -Be 5000
+        }
+
         It 'applies jitter proportionally (attempt 4, RandomValue 0.5 -> half of min(30000, 16000))' {
             Get-NextBackoffDelayMilliseconds -AttemptNumber 4 -RandomValue 0.5 -BaseMilliseconds 1000 -CeilingMilliseconds 30000 | Should -Be 8000
         }

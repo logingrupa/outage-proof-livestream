@@ -32,13 +32,11 @@ Describe 'Invoke-Probe (probes/vps.psm1) against a real local SRT listener' -Tag
             return
         }
 
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
+        $listenPort = Get-FreeRelayPort
         $receivedPath = Join-Path $TestDrive 'integration-probe-received.ts'
         $listenerProcess = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
 
         try {
-            Start-Sleep -Seconds 2   # let the listener bind before the probe fires (mirrors FfmpegProcess.Tests.ps1)
-
             $config = [pscustomobject]@{
                 RelayHost          = '127.0.0.1'
                 RelayPort          = $listenPort
@@ -68,7 +66,7 @@ Describe 'Invoke-Probe (probes/vps.psm1) against a real local SRT listener' -Tag
         }
 
         # A closed loopback port -- no listener ever started here.
-        $closedPort = Get-Random -Minimum 40001 -Maximum 50000
+        $closedPort = Get-FreeRelayPort
 
         $config = [pscustomobject]@{
             RelayHost          = '127.0.0.1'

@@ -1,39 +1,85 @@
 # outage-proof-livestream
 
-A church-service livestream pipeline that survives network, router, and relay outages with zero content loss.
+A church livestream that keeps going when the internet drops.
 
-## Value proposition
+OBS records the service to a `.ts` file on the church PC and never touches the network. A small Windows service reads that file while it grows and sends it to a relay on a VPS, which feeds one to four YouTube channels.
 
-OBS records the service to a local `.ts` file on disk and never touches the network directly. A small Windows service (`pusher.ps1`) tails that growing file and pushes it to a relay VPS, which fans it out to YouTube.
+The relay confirms every byte once it is on its own disk. Only confirmed bytes count as sent. After an outage of the network, the router or the relay, the relay says how much it has and the PC continues from there, faster than the recording grows. The file on the church PC is the buffer, so nothing you recorded is skipped or reordered.
 
-Any outage in the network, the router, or the relay means **zero content loss** — the disk file on the church PC *is* the buffer. When connectivity comes back, the pusher resumes from the exact byte offset it left off at and catches up faster than realtime, so the YouTube DVR stays gapless.
+YouTube plays about four minutes behind. While those four minutes last, viewers do not notice an outage. If it lasts longer, YouTube freezes and then continues from where it stopped.
 
-Nothing is ever skipped, and nothing is ever reordered. The pusher reads the recording file strictly in consecutive byte order — that guarantee is what makes the output gapless, even after a multi-minute outage.
+## Status
 
-## Architecture
+The confirmed transport is new. In our test with real 4K video, a 30-second outage and a 40-second buffer, 2250 of 2250 frames came through and the longest pause was 0.7 seconds. It has not carried a real service yet. The older `tcp` transport has carried ours.
+
+## How it fits together
 
 ```
-OBS  -->  local .ts file  -->  pusher.ps1 (tails from byte offset)  -->  [tcp | srt]  -->  VPS relay  -->  YouTube
+church PC                                              VPS
+OBS -> recording.ts -> pusher.ps1 == ssh tunnel ==> receiver -> file on disk -> reader -> YouTube
+                                  <== confirmed ===                            (one per channel, 4 min behind)
 ```
-
-The leftmost hop (OBS writing to disk) never leaves the machine — the `.ts` file is the buffer that makes every hop to its right recoverable. If the pusher, the network, or the relay drops out, the file just keeps growing on disk until the pusher can resume sending from where it left off.
 
 ## Requirements
 
 - **Church PC:** Windows 10 or newer, PowerShell 7.4+, ffmpeg 7.1.x on `PATH`
 - **Relay:** an Ubuntu VPS with a public IP (no bonded WAN, no special router, no tunnel required)
 
-## Quickstart — Windows (the church PC)
+## Setup: the church PC
 
-1. Clone this repository onto the machine running OBS.
-2. Copy `.env.example` to `.env` and set at least:
-   - `RECORDING_FOLDER_PATH` — the folder OBS records `.ts` files into
-   - `RELAY_HOST` / `RELAY_PORT` — the VPS relay's address and port
-3. Run `install.ps1` from an elevated (Administrator) PowerShell prompt.
+1. Clone this repository onto the machine that runs OBS.
+2. Make an ssh key without a passphrase for the tunnel. The VPS setup needs the `.pub` file.
+   ```powershell
+   ssh-keygen -t ed25519 -f relay-key
+   ```
+3. Copy `.env.example` to `.env` and set these lines:
 
-`install.ps1` is honest about what it does and does not do: it registers a Windows Scheduled Task (`GaplessSupervisor`) that starts the supervisor at boot. The task runs `supervisor.ps1` as the account that ran the elevated installer (or the one passed as `-OperatorUserName`) under S4U, so it runs at boot before anyone logs on and stores no password. It has a boot trigger, a daily 04:05 watchdog and no execution time limit. The daily watchdog repeats every 5 minutes, so a supervisor that died is relaunched within 5 minutes, and a running one is never touched. A legacy `GaplessSrtPusher` task from older installs is removed automatically. The supervisor comes up **idle** and streams nothing until an operator explicitly presses Start on the dashboard.
+   | Line | Value |
+   |---|---|
+   | `RECORDING_FOLDER_PATH` | the folder OBS records `.ts` files into |
+   | `RELAY_PROTOCOL` | `confirmed` |
+   | `RELAY_HOST` | `127.0.0.1`, because the tunnel ends on this PC |
+   | `RELAY_PORT`, `TUNNEL_LOCAL_PORT` | the same free port on this PC |
+   | `TUNNEL_VPS_HOST`, `TUNNEL_VPS_PORT`, `TUNNEL_VPS_USER` | the address, ssh port and tunnel user of your VPS |
+   | `TUNNEL_REMOTE_PORT` | the relay's port on the VPS, `8891` unless you changed it |
+   | `TUNNEL_SSH_IDENTITY_FILE` | the full path of `relay-key` |
+   | `TUNNEL_INTERFACE_ALIAS` | the network adapter the stream may use, as shown by `Get-NetAdapter` |
 
-## Quickstart — VPS (the relay)
+4. Set up the VPS (next section).
+5. From an elevated PowerShell, register the service and the tunnel:
+   ```powershell
+   .\install.ps1
+   .\install.ps1 -RegisterTunnel
+   ```
+6. Open `http://localhost:8787`, start recording in OBS and press Start. YouTube begins when the relay holds four minutes of video.
+
+If `.env` does not exist, `install.ps1` makes one with `RELAY_PROTOCOL=confirmed`. It never changes an existing `.env`. An older install without that line stays on `tcp`. Update its relay first, then add the line, because the PC and the relay must use the same transport.
+
+`install.ps1` registers a Windows Scheduled Task (`GaplessSupervisor`) that starts the supervisor at boot. The task runs `supervisor.ps1` as the account that ran the elevated installer (or the one passed as `-OperatorUserName`) under S4U, so it runs at boot before anyone logs on and stores no password. It has a boot trigger, a daily 04:05 watchdog and no execution time limit. The daily watchdog repeats every 5 minutes, so a supervisor that died is relaunched within 5 minutes, and a running one is never touched. A legacy `GaplessSrtPusher` task from older installs is removed automatically. The supervisor comes up **idle** and streams nothing until an operator explicitly presses Start on the dashboard.
+
+## Setup: the VPS, confirmed transport
+
+You need Debian 12 or newer, or Ubuntu 22.04 or newer. HEVC video needs ffmpeg 6.1 or newer on the VPS, which is newer than those two ship. H.264 works with their own version.
+
+1. On the recording PC, create a key for the tunnel:
+   ```powershell
+   ssh-keygen -t ed25519 -f relay_ed25519
+   ```
+2. Copy the whole `tools/` folder to the VPS. The scripts must keep their Linux line endings.
+3. On the VPS, as root, preview the changes and then install:
+   ```bash
+   export TUNNEL_PUBLIC_KEY="ssh-ed25519 AAAA... the content of relay_ed25519.pub"
+   export YOUTUBE_CHANNELS="main"
+   DRYRUN=1 bash tools/vps/setup-confirmed-relay.sh
+   bash tools/vps/setup-confirmed-relay.sh
+   ```
+   `YOUTUBE_CHANNELS` takes one to four names, for example `"main spanish"`.
+4. Put your YouTube address and stream key into `/etc/smooth-relay/env`, one line per channel, for example `YT_RTMPS_URL_MAIN=rtmps://a.rtmp.youtube.com/live2/YOUR-STREAM-KEY`. Then run the setup script again.
+5. On the PC, set the `TUNNEL_*` lines in `.env`: user `relay-tunnel`, remote port `8891`. Then run `install.ps1 -RegisterTunnel`.
+
+The relay listens only on the VPS itself, so do not open a port for it. The tunnel user can do nothing except reach the relay.
+
+## Setup: the VPS, older transports (tcp and srt)
 
 1. Copy the `tools/vps/` folder to the VPS.
 2. Run it once with `DRYRUN=1` to preview what it would do, with zero side effects:
@@ -54,18 +100,40 @@ The leftmost hop (OBS writing to disk) never leaves the machine — the `.ts` fi
 
 Re-running `setup-vps.sh` is safe at any time, including while a stream is live: it only restarts the relay unit when its configuration actually changed. `DRYRUN=1` mutates nothing at all — not the filesystem, not systemd.
 
-## Transport comparison
+## Transports
+
+`RELAY_PROTOCOL` in `.env` picks one. Both ends must use the same.
 
 | Transport | Status | Notes |
 |-----------|--------|-------|
-| `tcp` | **Default, recommended** | Plain TCP; the kernel's own congestion control paces the send. No libsrt build needed on either end. Works through NAT with a single forwarded port. |
-| `srt` | Advanced | Needs a libsrt-enabled ffmpeg on **both** ends. Rides UDP. Requires `transtype=file` on **both** the pusher and the relay listener — a mismatch is rejected at handshake with `REJECT 1012 MessageAPI/StreamAPI collision`. |
+| `confirmed` | For new installs | The relay confirms every stored byte. Runs through an ssh tunnel, so the relay port is not open to the internet. |
+| `tcp` | Older | ffmpeg pushes over plain TCP. It cannot tell what reached the relay. |
+| `srt` | Older, advanced | Rides UDP and needs a libsrt-enabled ffmpeg on both ends, with `transtype=file` on both. A mismatch is rejected with `REJECT 1012 MessageAPI/StreamAPI collision`. On an uncontrolled path its retransmissions can add load, cause more loss and so more retransmissions. |
 
-`tcp` is the default because an uncontrolled UDP path can let SRT's file-mode retransmission feed back on itself: packet loss triggers retransmits, retransmits add more load, more load causes more loss — a retransmit storm that gets worse the harder it tries to recover. TCP's own congestion control does not have that failure mode, so it is the safer default for anyone starting from scratch. `srt` remains available for setups that specifically need it, as long as both ends are kept in file mode.
+With `tcp` and `srt` the dashboard says that delivery is not confirmed, and Skip to live and Stop now are off.
+
+Your upload has to be clearly faster than the recording. Catching up takes about outage x recording speed / (upload - recording speed). With a 26 Mbit/s recording and a 40 Mbit/s upload, a 3-minute outage needs about 6 minutes.
 
 ## Dashboard
 
-Once the pusher is running, a live status dashboard is served at `http://localhost:8787`. It is plain HTML and JS with no build step and no bundler — the pusher process serves it directly.
+The supervisor serves it at `http://localhost:8787`, on this PC only. It is plain HTML and JavaScript with no build step.
+
+The top line says what is happening: YouTube is OK, the internet is down, catching up, YouTube has probably frozen, one channel is down, the VPS can't be checked, the buffer is filling, or finished. The bar below shows how much video is safe on the relay and how much is only on this PC. During an outage the first number counts down to the moment viewers notice.
+
+Nothing on the page is green unless the relay has confirmed something in the last 3 seconds.
+
+| Button | What it does | What viewers miss |
+|---|---|---|
+| Start | Sends the current recording. | nothing |
+| Finish | Sends the rest, lets YouTube play it all, then stops. | nothing |
+| Skip to live | Drops what is not sent yet and continues from now. | the unsent part |
+| Stop now | Ends YouTube within seconds. OBS keeps recording. | everything still buffered |
+
+Each button shows its cost before you press it, and all but Start ask first. The speed graph shows confirmed upload against the recording for the last 10 minutes, with interruptions striped.
+
+Under More you find the upload limit, the recordings, the settings and technical details. Buttons to reconnect a single YouTube channel appear there only for the channels listed in `lib/SmoothRelayUnits.psm1`, and only when the `PROBE_VPS_SSH_*` lines in `.env` give this PC admin access to the VPS.
+
+To look at the page without a stream, run `pwsh -File tests/Show-DashboardFixture.ps1 -Fixture network-down`. It shows made-up data.
 
 ## Scope, honestly
 

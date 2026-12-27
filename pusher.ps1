@@ -17,6 +17,11 @@ FfmpegProcess kills it and signals RestartNeeded -- this loop seeks the FileStre
 back by the unsent chunk's length (never skip bytes, D-05) and restarts ffmpeg
 before retrying.
 
+RELAY_PROTOCOL=confirmed does not use that loop: the bottom of this file hands over to
+Start-ConfirmedPusher (lib/ConfirmedPusher.psm1), which sends the recording's raw bytes and
+counts only what the VPS confirms. Everything from Start-Pusher on belongs to 'tcp' and
+'srt', which stay until two services have passed on 'confirmed'.
+
 Phase 1 scope only (D-16): no runspaces, no jobs, no dashboard (Phase 5+). Phase 2
 added reconnect/backoff; Phase 3 added folder+glob rotation detection and the
 two-signal end-of-service gate (this file). Configuration lives in top-of-script
@@ -36,6 +41,8 @@ $ErrorActionPreference = 'Stop'
 # Code 4 (261018) = another pusher of this install holds the per-install Pusher mutex;
 # this one stood down before it touched the offset, the control flag, the recording or
 # ffmpeg, so the supervisor waits instead of counting a crash.
+# Code 5 = Stop now was carried out (lib/ConfirmedPusher.psm1): nothing more is sent, and
+# the recording was not delivered in full, so it is not a clean finish.
 # ---------------------------------------------------------------------------
 $script:ExitCodeConfigError = 2
 # Front C (260718-j58/Task 3/EOS-DRAIN-01): a bounded end-of-service give-up with
@@ -147,7 +154,7 @@ $recordingFolderPath          = $config.RecordingFolderPath      # OBS recording
 $recordingFilenameGlob        = $config.RecordingFilenameGlob    # OBS output filename pattern (D-01)
 $relayHost                   = $config.RelayHost                # SRT relay target host
 $relayPort                   = $config.RelayPort                # SRT relay target port
-$relayProtocol               = $config.RelayProtocol            # 'srt' (tunnel path) or 'tcp' (raw mpegts over MPTCP-proxied TCP; 2026-07-26 ARQ-storm escape)
+$relayProtocol               = $config.RelayProtocol            # 'confirmed' (raw bytes, VPS acknowledges), 'tcp' or 'srt' (both through ffmpeg)
 $latencyMicroseconds         = $config.LatencyMicroseconds       # SRT latency, microseconds (D-19)
 $srtMaxBandwidthBytesPerSecond = $config.SrtMaxBandwidthBytesPerSecond # SRT maxbw ceiling on aggregate send incl. retransmits; prevents uncapped-ARQ congestion collapse (debug/srt-throughput-degraded-today.md); 0 = unlimited
 $srtSendBufferBytes          = $config.SrtSendBufferBytes         # TIER 1: SRT sndbuf; larger sender buffer rides a loss burst before stdin backpressure; 0 = omit (debug/srt-throughput-degraded-today.md)
@@ -176,6 +183,13 @@ $growthRateSmoothingSeconds   = $config.GrowthRateSmoothingSeconds # EWMA time-c
 $srtLatencySeconds            = $latencyMicroseconds / 1000000.0   # SRT latency in seconds, feeds the D-12 margin formula
 $resumeMarginFloorBytes       = $config.ResumeMarginFloorBytes   # >= one chunk (D-12)
 $resumeMarginCeilingBytes     = $config.ResumeMarginCeilingBytes # 2 MB safety ceiling on the resume re-send margin (D-12)
+if ($relayProtocol -eq 'tcp') {
+    # The ssh tunnel's buffers, not SRT latency, decide how much is unconfirmed: one fixed
+    # margin for every resume, whatever rate has been observed.
+    $coldStartResumeMarginBytes = $config.TcpResumeMarginBytes
+    $resumeMarginFloorBytes     = $config.TcpResumeMarginBytes
+    $resumeMarginCeilingBytes   = $config.TcpResumeMarginBytes
+}
 $sustainedHealthyWindowSeconds = $config.SustainedHealthyWindowSeconds # backoff attempt-counter reset threshold, > ceiling (Pitfall 4)
 $sessionResumeStaleAfterSeconds = $config.SessionResumeStaleAfterSeconds # SESS-01/D-01/D-02: a resolved resume file last written longer ago than this is a prior session, not this one
 $recordingStartStaleAfterSeconds = $config.RecordingStartStaleAfterSeconds # START-STALE-01/260809-ow9: guards ONLY Start-Pusher's initial file pick (null-resume branch), never the mid-session rotation path
@@ -220,6 +234,49 @@ $controlFilePath               = Get-PusherControlFilePath -ScriptRoot $PSScript
 # override needed. Production resolves next to the real state/offset.json, exactly
 # like $controlFilePath resolves next to state/control.json.
 $statsFilePath                 = Join-Path (Split-Path -Parent $stateFilePath) 'stats.json'
+
+function Get-ConfirmedPusherSettings {
+    <#
+    .SYNOPSIS
+    Collects the top-of-script variables Start-ConfirmedPusher needs into one object, so
+    that loop depends on no variable of this script.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param()
+
+    return [pscustomobject]@{
+        RecordingFolderPath               = $recordingFolderPath
+        RecordingFilenameGlob             = $recordingFilenameGlob
+        RelayHost                         = $relayHost
+        RelayPort                         = $relayPort
+        StateDirectory                    = Split-Path -Parent $stateFilePath
+        StatsFilePath                     = $statsFilePath
+        ControlFilePath                   = $controlFilePath
+        EnvPath                           = $envPath
+        ChunkSizeBytes                    = $chunkSizeBytes
+        PollIntervalMilliseconds          = $pollIntervalMilliseconds
+        # The 5-10 s band of the older transports protected ffmpeg from a half-written packet;
+        # raw bytes need none, and the dashboard calls more than 10 s behind "catching up".
+        TargetLowSeconds                  = 1.0
+        TargetHighSeconds                 = 2.0
+        CatchUpMultiplier                 = $catchUpMultiplier
+        SendCeilingBytesPerSecond         = $absoluteSendCeilingBytesPerSecond
+        ColdStartCeilingBytesPerSecond    = $coldStartCatchUpCeilingBytesPerSecond
+        GrowthRateSmoothingSeconds        = $growthRateSmoothingSeconds
+        BackoffBaseMilliseconds           = $backoffBaseMilliseconds
+        BackoffCeilingMilliseconds        = 5000    # every second of waiting costs YouTube buffer
+        SilenceTimeoutSeconds             = 15.0    # shorter would reconnect during a VPS disk stall
+        SessionResumeStaleAfterSeconds    = $sessionResumeStaleAfterSeconds
+        RecordingStartStaleAfterSeconds   = $recordingStartStaleAfterSeconds
+        GrowthStallSustainedWindowSeconds = $growthStallSustainedWindowSeconds
+        GrowthStallDegradedWindowSeconds  = $growthStallDegradedWindowSeconds
+        FinishMaxDurationSeconds          = $endOfServiceReconnectMaxDurationSeconds
+        StopNowMaxDurationSeconds         = 300.0   # longer than the 240 s buffer: nothing left to stop
+        PlayoutSilenceSeconds             = 60.0
+        ObsLivenessProvider               = { Get-ResolvedObsLiveness }
+    }
+}
 
 function Get-ResolvedObsLiveness {
     <#
@@ -421,7 +478,8 @@ function Invoke-PusherReconnectEscalation {
     .SYNOPSIS
     The ONE reconnect+resume escalation action (D-02/D-05/D-11/D-12, Front A/260718-j58)
     -- classifies the outage start log line, backs off, rewinds $FileStream by the D-12
-    dynamic margin (byte-exact, never skips), publishes outage stats with a widened
+    dynamic margin (byte-exact, never skips, never before the failed ffmpeg's own start
+    position -- Get-ResumeSeekPosition), publishes outage stats with a widened
     staleness deadline, sleeps, and restarts ffmpeg. Every call site that decides a
     write failure is genuine death (or a stall past the bounded
     SRT_STALL_TOLERANCE_SECONDS ceiling) calls THIS ONE function -- the mid-stream
@@ -500,9 +558,10 @@ function Invoke-PusherReconnectEscalation {
         -ObservedBytesPerSecond $RawObservedBytesPerSecond -ChunkSizeBytes $ChunkSizeBytesValue `
         -FloorBytes $ResumeMarginFloorBytesValue -CeilingBytes $ResumeMarginCeilingBytesValue `
         -ColdStartMarginBytes $ColdStartResumeMarginBytesValue
-    $restartSeekPosition = [Math]::Max([long]0, $FileStream.Position - $UnsentChunkLengthBytes - $dynamicResumeMarginBytes)
-    $restartSeekPosition -= ($restartSeekPosition % 188)
+    $restartSeekPosition = Get-ResumeSeekPosition -AcceptedPosition ($FileStream.Position - $UnsentChunkLengthBytes) `
+        -MarginBytes $dynamicResumeMarginBytes -EarliestPosition $ResilienceState.FfmpegStartPosition
     $FileStream.Seek($restartSeekPosition, [System.IO.SeekOrigin]::Begin) | Out-Null
+    $ResilienceState.FfmpegStartPosition = $restartSeekPosition
 
     Write-Log -Level Warning -Message "ffmpeg exit classified as $ExitClassification -- reconnecting in ${reconnectDelayMilliseconds}ms (attempt $newBackoffAttemptNumber), resuming from position $($FileStream.Position) (margin $dynamicResumeMarginBytes bytes), delay-behind-live ${SecondsBehindLiveValue}s"
 
@@ -733,11 +792,8 @@ function Start-Pusher {
     $startupResumeMarginBytes = Get-ResumeSafetyMarginBytes -SrtLatencySeconds $resumeMarginLatencySeconds `
         -ObservedBytesPerSecond 0 -ChunkSizeBytes $chunkSizeBytes -FloorBytes $resumeMarginFloorBytes `
         -CeilingBytes $resumeMarginCeilingBytes -ColdStartMarginBytes $coldStartResumeMarginBytes
-    # [long] arg1 forces the (Int64,Int64) Max overload: $resumeByteOffset is [long] and a
-    # resume from a >2GB persisted offset would otherwise coerce arg2 to Int32 and crash
-    # (int32-overflow-large-backlog).
-    $resumeSeekPosition = [Math]::Max([long]0, $resumeByteOffset - $startupResumeMarginBytes)
-    $resumeSeekPosition -= ($resumeSeekPosition % 188)
+    $resumeSeekPosition = Get-ResumeSeekPosition -AcceptedPosition $resumeByteOffset `
+        -MarginBytes $startupResumeMarginBytes -EarliestPosition 0
     if ($resumeSeekPosition -ne $resumeByteOffset) {
         Write-Log -Level Info -Message "Resume safety margin: seeking to $resumeSeekPosition (re-sending up to $($resumeByteOffset - $resumeSeekPosition) bytes as a bounded overlap, D-05/D-12)"
     }
@@ -805,6 +861,9 @@ function Start-Pusher {
     # window, Pitfall 4) -- the reset behavior that makes BackoffAttemptNumber useless as the
     # session total DASH-02 asks for (RESEARCH.md Open Question 1).
     $resilienceState = @{
+        # Where the running ffmpeg started reading: the lower bound for its replacement's
+        # seek (Get-ResumeSeekPosition). Updated on every ffmpeg start.
+        FfmpegStartPosition      = $resumeSeekPosition
         SecondsBehindLive        = 0.0
         BackoffAttemptNumber     = 0
         CumulativeReconnectCount = 0
@@ -847,6 +906,11 @@ function Start-Pusher {
     $drainStartEpochSeconds = $null
     $drainAttemptCount      = 0
     $drainGaveUp            = $false
+    # Where this session's sending ends: open until an operator stop fixes it at the length
+    # the recording has then, like finishOffset of the confirmed transport. Without it a
+    # drain slower than the recording (a low SEND_CEILING_BYTES_PER_SECOND, a slow network)
+    # follows the growing file and never ends.
+    $sendingEndPosition     = [long]::MaxValue
 
     # Catch-up pacing schedule (260726): absolute schedule so blocking stdin-write time
     # counts against the pacing quota -- per-chunk sleep alone made the ceiling
@@ -1181,6 +1245,7 @@ function Start-Pusher {
 
                         $lastObservedLength     = $fileStream.Length
                         $lastAcceptedPosition   = $fileStream.Position
+                        $resilienceState.FfmpegStartPosition = $fileStream.Position
                         $growthRateWindow       = @()
                         # Reset alongside $growthRateWindow (Rule 1, 05-06): the old file's
                         # accepted-position samples are meaningless against the new file's
@@ -1243,6 +1308,7 @@ function Start-Pusher {
                 if ($null -eq $drainStartEpochSeconds) {
                     $drainStartEpochSeconds = Get-MonotonicSeconds
                     $drainCatchUpNextSendEpochSeconds = $null
+                    if (Get-ResolvedExplicitStopRequest) { $sendingEndPosition = $fileStream.Length }
                     # Task 3 (CHUR-03): drain-local time-based publish cadence, alongside
                     # (never replacing) the existing bytes-based one below -- reuses
                     # $persistIntervalMilliseconds, no new interval constant. 0.0 so the
@@ -1253,6 +1319,7 @@ function Start-Pusher {
 
                 while (($fileStream.Position -lt $fileStream.Length) -or $pendingWriteInFlight) {
                     $drainNowEpochSeconds = Get-MonotonicSeconds
+                    $drainEndPosition = [Math]::Min($fileStream.Length, $sendingEndPosition)
 
                     # Task 3 (CHUR-03): live drain telemetry, recomputed on EVERY
                     # iteration -- including while a write is stalled and no bytes are
@@ -1266,7 +1333,7 @@ function Start-Pusher {
                     # shows stays honestly whatever the last live window held -- no
                     # fabrication either way.
                     $sendRateWindow = Update-GrowthRateWindow -Window $sendRateWindow -BytesTotal $lastAcceptedPosition -TimestampEpochSeconds $drainNowEpochSeconds -SmoothingSeconds $growthRateSmoothingSeconds
-                    $secondsBehindLive = Get-SecondsBehindLive -BytesBehind ($fileStream.Length - $lastAcceptedPosition) -BytesPerSecond $lastKnownGoodRecordBytesPerSecond
+                    $secondsBehindLive = Get-SecondsBehindLive -BytesBehind ($drainEndPosition - $lastAcceptedPosition) -BytesPerSecond $lastKnownGoodRecordBytesPerSecond
                     $resilienceState.SecondsBehindLive = $secondsBehindLive
 
                     # Time-based publish cadence, ALONGSIDE (never replacing) the
@@ -1277,7 +1344,7 @@ function Start-Pusher {
                     $millisecondsSinceLastDrainStatsPublish = ($drainNowEpochSeconds - $drainLastStatsPublishEpochSeconds) * 1000
                     if ($millisecondsSinceLastDrainStatsPublish -ge $persistIntervalMilliseconds) {
                         Publish-PusherStats -StatsFilePath $statsFilePath -PusherState $pusherState `
-                            -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $fileStream.Length `
+                            -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $drainEndPosition `
                             -SendBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $sendRateWindow -Smoothed) `
                             -RecordBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $growthRateWindow -Smoothed) `
                             -SecondsBehindLive $secondsBehindLive -BackoffAttemptNumber $backoffAttemptNumber `
@@ -1328,7 +1395,7 @@ function Start-Pusher {
                             if ($bytesSinceLastCommit -ge $persistIntervalBytes) {
                                 Save-PusherOffset -StateFilePath $stateFilePath -RecordingFilePath $currentRecordingFilePath -ByteOffset $lastAcceptedPosition
                                 Publish-PusherStats -StatsFilePath $statsFilePath -PusherState $pusherState `
-                                    -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $fileStream.Length `
+                                    -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $drainEndPosition `
                                     -SendBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $sendRateWindow -Smoothed) `
                                     -RecordBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $growthRateWindow -Smoothed) `
                                     -SecondsBehindLive $secondsBehindLive -BackoffAttemptNumber $backoffAttemptNumber `
@@ -1396,11 +1463,12 @@ function Start-Pusher {
                         continue
                     }
 
-                    $finalChunkResult = Read-StableChunk -FileStream $fileStream -LastObservedLength $fileStream.Length -ChunkSizeBytes $chunkSizeBytes
+                    $finalChunkResult = Read-StableChunk -FileStream $fileStream -LastObservedLength $drainEndPosition -ChunkSizeBytes $chunkSizeBytes
                     if (-not $finalChunkResult.HasStableData) {
-                        # A legitimate sub-188-byte trailing remainder can never become a
-                        # deliverable whole packet (same never-skip reasoning the rotation
-                        # switch documents) -- this is a clean, non-give-up exit.
+                        # Everything up to the end of the drain is sent. A legitimate
+                        # sub-188-byte trailing remainder can never become a deliverable whole packet
+                        # (same never-skip reasoning the rotation switch documents) -- this is a
+                        # clean, non-give-up exit.
                         break
                     }
 
@@ -1511,7 +1579,7 @@ function Start-Pusher {
                         # watching pending bytes fall toward zero after pressing Stop -- the
                         # timeline bar and drain ETA keep moving while the backlog drains.
                         Publish-PusherStats -StatsFilePath $statsFilePath -PusherState $pusherState `
-                            -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $fileStream.Length `
+                            -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $drainEndPosition `
                             -SendBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $sendRateWindow -Smoothed) `
                             -RecordBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $growthRateWindow -Smoothed) `
                             -SecondsBehindLive $secondsBehindLive -BackoffAttemptNumber $backoffAttemptNumber `
@@ -1694,7 +1762,7 @@ function Start-Pusher {
         # should not lie for even one poll. $fileStream is still open here (Close-Tailer runs
         # after this call), so .Length is safe to read.
         Publish-PusherStats -StatsFilePath $statsFilePath -PusherState 'Stopped' `
-            -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes $fileStream.Length `
+            -RecordingFilePath $currentRecordingFilePath -OffsetBytes $lastAcceptedPosition -FileLengthBytes ([Math]::Min($fileStream.Length, $sendingEndPosition)) `
             -SendBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $sendRateWindow -Smoothed) `
             -RecordBytesPerSecond (Get-StatsWindowAverageBytesPerSecond -Window $growthRateWindow -Smoothed) `
             -SecondsBehindLive $secondsBehindLive -BackoffAttemptNumber $backoffAttemptNumber `
@@ -1708,7 +1776,14 @@ function Start-Pusher {
 }
 
 try {
-    Start-Pusher
+    # The one place the transport is chosen. The modules load here, so that nothing in them
+    # can stop the older transports.
+    if ($relayProtocol -eq 'confirmed') {
+        Import-Module (Join-Path $PSScriptRoot 'lib/ConfirmedPusher.psm1') -Force
+        $script:pusherTerminalExitCode = Start-ConfirmedPusher -Settings (Get-ConfirmedPusherSettings)
+    } else {
+        Start-Pusher
+    }
 } finally {
     # A crash still exits non-zero and a hard kill skips this on purpose: the mutex is then
     # abandoned, which the next pusher and the supervisor's probe both count as free.

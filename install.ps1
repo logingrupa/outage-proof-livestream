@@ -60,6 +60,7 @@ $ErrorActionPreference = 'Stop'
 Import-Module ScheduledTasks -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'lib/Logging.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'lib/Config.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'lib/TunnelSettings.psm1') -Force
 
 # Fixed TaskName (idempotency key, SVC-02): Register-ScheduledTask -Force always
 # targets this exact name, so re-running install.ps1 updates the same task in
@@ -226,6 +227,10 @@ function Initialize-PusherEnvFile {
     absent. An existing `.env` (an operator's already-configured deployment) is
     never touched -- this must remain safe to call on every install.ps1 rerun
     (D-11 idempotency covers this too, not just the Scheduled Task).
+
+    Upgrade rule: the new .env says RELAY_PROTOCOL=confirmed. An existing .env without that
+    line keeps meaning 'tcp', the code default, because its relay server may not know the
+    newer protocol; the installer only says so.
     #>
     [CmdletBinding()]
     param(
@@ -237,6 +242,9 @@ function Initialize-PusherEnvFile {
 
     if (Test-Path -LiteralPath $envPath) {
         Write-Log -Level Debug -Message ".env already exists at '$envPath' -- leaving the operator's existing config untouched (never overwrite)"
+        if (-not (Read-DotEnvFile -Path $envPath).ContainsKey('RELAY_PROTOCOL')) {
+            Write-Log -Level Warning -Message "RELAY_PROTOCOL is not in .env, so this install stays on 'tcp'. Update the relay server first, then add RELAY_PROTOCOL=confirmed."
+        }
         return
     }
     if (-not (Test-Path -LiteralPath $envExamplePath)) {
@@ -244,7 +252,9 @@ function Initialize-PusherEnvFile {
         return
     }
 
-    Copy-Item -LiteralPath $envExamplePath -Destination $envPath
+    $relayProtocolLine = 'RELAY_PROTOCOL=confirmed'
+    $otherLines = @(Get-Content -LiteralPath $envExamplePath -Encoding utf8 | Where-Object { $_ -notmatch '^\s*RELAY_PROTOCOL\s*=' })
+    [System.IO.File]::WriteAllLines($envPath, [string[]] ($otherLines + $relayProtocolLine))
     Write-Log -Level Info -Message "First-run: copied .env.example to '$envPath' -- edit .env for this church's deployment before the service starts (CFG-01)"
 }
 
@@ -509,8 +519,18 @@ function Register-TunnelScheduledTask {
     Register-ScheduledTask -Force is the idempotency mechanism (AO-01
     adjacency edge, mirrors SVC-02): a re-run with an existing same-name task
     updates it in place, never a duplicate, never an error.
+
+    The task carries no arguments: the script reads the TUNNEL_* lines of .env itself, so a
+    changed line needs a restart of the task and no new registration. They are checked here
+    too, because a mistake is easier to see in this window than in the log of a boot task.
+
+    RETURNS [bool]: $true when the task was registered, or when the tunnel helper script is
+    absent (an expected skip on a deployment without the helper); $false when registration
+    was refused. The reason is already logged; Invoke-TunnelRegistration turns $false into
+    exit 1.
     #>
     [CmdletBinding()]
+    [OutputType([bool])]
     param(
         [string] $ScriptRoot = $PSScriptRoot
     )
@@ -519,9 +539,28 @@ function Register-TunnelScheduledTask {
 
     if (-not (Test-Path -LiteralPath $scriptPath)) {
         Write-Log -Level Warning -Message "Register-TunnelScheduledTask: tunnel helper script not found at '$scriptPath' -- no Scheduled Task was registered. This deployment does not ship the ssh-forwarding tunnel helper, which is only needed when the relay is not directly reachable from the OBS machine; a directly-reachable relay needs no tunnel, so this skip is expected and harmless."
-        return
+        return $true
     }
 
+    try {
+        $tunnelSettings = Read-TunnelSettings -EnvFilePath (Join-Path $ScriptRoot '.env')
+    } catch {
+        Write-Log -Level Error -Message "Register-TunnelScheduledTask: $($_.Exception.Message)`nNothing was registered."
+        return $false
+    }
+    # Without an adapter Windows picks the route, and the stream can end up on the wrong one.
+    if (-not $tunnelSettings.InterfaceAlias -and $tunnelSettings.RelayProtocol -eq 'confirmed') {
+        Write-Log -Level Error -Message 'TUNNEL_INTERFACE_ALIAS is blank -- RELAY_PROTOCOL=confirmed needs the name of the one network adapter the stream may use (see Get-NetAdapter). Set it in .env. Nothing was registered.'
+        return $false
+    }
+    if (-not $tunnelSettings.InterfaceAlias) {
+        Write-Log -Level Warning -Message 'TUNNEL_INTERFACE_ALIAS is blank -- Windows picks the network adapter for the stream.'
+    }
+    if (-not $tunnelSettings.IdentityFile) {
+        Write-Log -Level Warning -Message 'TUNNEL_SSH_IDENTITY_FILE is blank -- the tunnel needs the password program (askpass) to log in.'
+    }
+
+    $existingTask = Get-ScheduledTask -TaskName $script:TunnelTaskName -ErrorAction SilentlyContinue
     $action = New-RepositoryScriptTaskAction -ScriptRoot $ScriptRoot -RelativeScriptPath $script:TunnelHelperRelativePath
     $triggers = New-AlwaysOnTaskTriggerSet -WatchdogTimeOfDay $script:TunnelWatchdogTimeOfDay
     $settings = New-AlwaysOnTaskSettingSet
@@ -529,7 +568,6 @@ function Register-TunnelScheduledTask {
     $principal = New-ScheduledTaskPrincipal `
         -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 
-    $existingTask = Get-ScheduledTask -TaskName $script:TunnelTaskName -ErrorAction SilentlyContinue
     if ($existingTask) {
         Write-Log -Level Info -Message "Existing Scheduled Task '$script:TunnelTaskName' found -- updating in place (idempotent -Force overwrite)"
     } else {
@@ -540,6 +578,7 @@ function Register-TunnelScheduledTask {
         -Settings $settings -Principal $principal -Force | Out-Null
 
     Write-Log -Level Info -Message "Scheduled Task '$script:TunnelTaskName' registered -- runs tools/bin/tcp-relay-tunnel.ps1 at boot as SYSTEM/ServiceAccount, daily $script:TunnelWatchdogTimeOfDay watchdog, no execution time limit"
+    return $true
 }
 
 function Get-VpsRouteConfiguration {
@@ -746,6 +785,10 @@ function Invoke-TunnelRegistration {
     route-persistence itself does not restart the currently-running tunnel
     process or interrupt a live stream -- it only writes Task Scheduler and
     routing-table state that takes effect on the NEXT boot.
+
+    261206-kkm: when Register-TunnelScheduledTask refuses (it returns $false and has
+    already logged why), the route step and the "registration complete" log are skipped
+    and the prerequisite-failure exit code is returned.
     #>
     [CmdletBinding()]
     [OutputType([int])]
@@ -764,7 +807,11 @@ function Invoke-TunnelRegistration {
         return $script:ExitCodePrerequisiteFailure
     }
 
-    Register-TunnelScheduledTask -ScriptRoot $PSScriptRoot
+    $tunnelTaskRegistered = Register-TunnelScheduledTask -ScriptRoot $PSScriptRoot
+    if (-not $tunnelTaskRegistered) {
+        return $script:ExitCodePrerequisiteFailure
+    }
+
     Set-VpsRoutePersistent
 
     Write-Log -Level Info -Message "Tunnel registration complete -- see the preceding log lines for whether the Scheduled Task '$script:TunnelTaskName' was registered or skipped, and whether a persistent VPS route was added or skipped (AO-01/D-09)."

@@ -6,7 +6,7 @@
 # Get-EndOfServiceDecision, Backoff.psm1's Get-NextBackoffDelayMilliseconds).
 #
 # WHY THIS MATTERS (D-10): buttons must reflect observed reality, never what was last
-# clicked. StartEnabled/StopEnabled/CutEnabled are derived solely from
+# clicked. StartEnabled/StopEnabled/CutEnabled/StopNowEnabled are derived solely from
 # PusherProcessAlive (a live CIM observation, lib/PusherProcess.psm1) and the computed
 # ConnectionState -- never from the control flag's stated intent and never from any
 # client-side "optimistic" state. A Start button that looks armed while a pusher is
@@ -95,6 +95,9 @@
 
 Set-StrictMode -Version Latest
 
+# How soon the accept loop notices a stopped listener. A request ends the wait at once.
+$script:ListenerStopCheckMilliseconds = 500
+
 # WR-02 convention (ControlFlag.psm1/Config.psm1 parity): Invoke-DashboardRequestHandler
 # calls Write-Log directly, so relying on the caller to have imported Logging would
 # turn a CommandNotFoundException loose on the first dashboard request. Deliberately
@@ -124,6 +127,13 @@ Import-Module (Join-Path $PSScriptRoot 'SessionState.psm1')
 # bytes counter via Get-NicSentBytes and folds a derived bytes/sec onto the view model --
 # imported here for the identical reason ProbeStore.psm1/SessionState.psm1 are.
 Import-Module (Join-Path $PSScriptRoot 'NicTelemetry.psm1')
+
+# 261101-yrc: the ApiYoutubeReconnect handler arm resolves the channel, checks the ssh
+# settings and the per-channel cooldown, and restarts one VPS YouTube reader through
+# YoutubeReconnect.psm1 (which in turn uses the shared lib/SshCommand.psm1 seam) --
+# imported here for the identical reason ProbeStore.psm1/SessionState.psm1 are. Like
+# them it never touches Get-DashboardViewModel.
+Import-Module (Join-Path $PSScriptRoot 'YoutubeReconnect.psm1')
 
 # T-05-25: the body-size cap for POST /api/control and POST /api/config. A control
 # POST is a few dozen bytes; an unbounded read on a localhost socket is a trivial
@@ -156,6 +166,59 @@ function Test-DashboardStatsHasProperty {
     return ($null -ne $Stats) -and ($Stats.PSObject.Properties.Name -contains $PropertyName)
 }
 
+function Test-DashboardNumber {
+    <#
+    .SYNOPSIS
+    Private (never exported): true for the numeric types ConvertFrom-Json can produce.
+
+    .OUTPUTS
+    Bool.
+    #>
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [AllowNull()] $Value
+    )
+
+    return $Value -is [double] -or $Value -is [int] -or $Value -is [long] -or $Value -is [decimal]
+}
+
+function Get-DashboardDelivery {
+    <#
+    .SYNOPSIS
+    Private (never exported), pure: the pusher's `delivery` object exactly as published,
+    plus ackAgeSeconds. The browser has no access to the monotonic clock behind
+    lastAckEpochSeconds, so the age has to be computed here.
+
+    ackAgeSeconds is $null when no ACK was received, and also when the recorded time lies
+    in the future: the monotonic clock restarts at every boot, so such a file predates
+    this boot and its age is unknown.
+
+    .OUTPUTS
+    PSCustomObject, or $null when the pusher publishes no delivery data.
+    #>
+    [CmdletBinding()]
+    [OutputType([pscustomobject])]
+    param(
+        [AllowNull()] [Parameter(Mandatory)] $Stats,
+        [Parameter(Mandatory)] [double] $NowMonotonicSeconds
+    )
+
+    if (-not (Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'delivery')) { return $null }
+    if ($Stats.delivery -isnot [pscustomobject]) { return $null }
+
+    $delivery = [ordered]@{}
+    foreach ($property in $Stats.delivery.PSObject.Properties) {
+        $delivery[$property.Name] = $property.Value
+    }
+
+    $lastAckEpochSeconds = $delivery['lastAckEpochSeconds']
+    $isAgeKnown = (Test-DashboardNumber -Value $lastAckEpochSeconds) -and ($lastAckEpochSeconds -le $NowMonotonicSeconds)
+    $delivery['ackAgeSeconds'] = if ($isAgeKnown) { $NowMonotonicSeconds - $lastAckEpochSeconds } else { $null }
+
+    return [pscustomobject] $delivery
+}
+
 function Get-DashboardViewModel {
     <#
     .SYNOPSIS
@@ -167,14 +230,14 @@ function Get-DashboardViewModel {
 
     .OUTPUTS
     PSCustomObject -- this object IS the /api/stats response body (D-26):
-    ConnectionState, StartEnabled, StopEnabled, CutEnabled, IsStale,
+    ConnectionState, PusherProcessAlive, StartEnabled, StopEnabled, CutEnabled, StopNowEnabled, StopNowRequested, IsStale,
     SecondsSinceUpdate, DelaySecondsBehindLive, DrainEtaSeconds, SentBytes,
     PendingBytes, TotalBytes, SendBytesPerSecond, RecordBytesPerSecond,
     RecordingFilePath, RecordingFileGrowing, BackoffAttemptNumber,
     CumulativeReconnectCount, OutageActive, LastClassificationCause,
     CatchUpCapUtilization, LastSuccessfulSendAgeSeconds, SessionFinished,
     LiveUptimeSeconds, SessionDurationSeconds, NewRecordingDetected,
-    NewRecordingFilePath, Reason.
+    NewRecordingFilePath, RelayProtocol, delivery, Reason.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -183,7 +246,8 @@ function Get-DashboardViewModel {
         [Parameter(Mandatory)] [bool] $PusherProcessAlive,
         [AllowNull()] [Parameter(Mandatory)] $Stats,
         [Parameter(Mandatory)] [double] $NowMonotonicSeconds,
-        [AllowNull()] $SessionState = $null
+        [AllowNull()] $SessionState = $null,
+        [bool] $StopNowRequested = $false
     )
 
     # Staleness: read the writer's own declared deadline off the payload (D-06).
@@ -192,10 +256,7 @@ function Get-DashboardViewModel {
     # unreadable deadline.
     $hasStaleDeadline = Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'staleAfterEpochSeconds'
     $staleAfterEpochSeconds = if ($hasStaleDeadline) { $Stats.staleAfterEpochSeconds } else { $null }
-    $isStaleDeadlineNumeric = $hasStaleDeadline -and (
-        $staleAfterEpochSeconds -is [double] -or $staleAfterEpochSeconds -is [int] -or
-        $staleAfterEpochSeconds -is [long] -or $staleAfterEpochSeconds -is [decimal]
-    )
+    $isStaleDeadlineNumeric = $hasStaleDeadline -and (Test-DashboardNumber -Value $staleAfterEpochSeconds)
     $isStale = ($null -eq $Stats) -or (-not $isStaleDeadlineNumeric) -or ($NowMonotonicSeconds -gt $staleAfterEpochSeconds)
 
     $outageActive = if (Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'outageActive') { [bool]$Stats.outageActive } else { $false }
@@ -259,7 +320,11 @@ function Get-DashboardViewModel {
         $reason = 'The pusher is alive, stats are fresh, and no outage is active -- streaming normally (this also covers a healthy mid-service file rotation).'
     }
 
-    $startEnabled = -not $PusherProcessAlive
+    $delivery = Get-DashboardDelivery -Stats $Stats -NowMonotonicSeconds $NowMonotonicSeconds
+    # In phase 'finished' the pusher only waits for YouTube to play the buffer, and Start
+    # makes it look for the next recording (lib/Playout.psm1).
+    $isPlayingOut = -not $isStale -and (Test-DashboardStatsHasProperty -Stats $delivery -PropertyName 'phase') -and $delivery.phase -eq 'finished'
+    $startEnabled = -not $PusherProcessAlive -or $isPlayingOut
     $stopEnabled = $PusherProcessAlive -and ($connectionState -ne 'Draining')
     $cutEnabled = $PusherProcessAlive -and ($connectionState -ne 'Draining')
 
@@ -301,10 +366,7 @@ function Get-DashboardViewModel {
     $lastSuccessfulSendAgeSeconds = $null
     if ($PusherProcessAlive -and -not $isStale -and (Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'lastSuccessfulSendEpochSeconds')) {
         $lastSuccessfulSendEpochSeconds = $Stats.lastSuccessfulSendEpochSeconds
-        $isLastSuccessfulSendNumeric = (
-            $lastSuccessfulSendEpochSeconds -is [double] -or $lastSuccessfulSendEpochSeconds -is [int] -or
-            $lastSuccessfulSendEpochSeconds -is [long] -or $lastSuccessfulSendEpochSeconds -is [decimal]
-        )
+        $isLastSuccessfulSendNumeric = Test-DashboardNumber -Value $lastSuccessfulSendEpochSeconds
         if ($isLastSuccessfulSendNumeric) {
             $lastSuccessfulSendAgeSeconds = $NowMonotonicSeconds - $lastSuccessfulSendEpochSeconds
         }
@@ -347,10 +409,7 @@ function Get-DashboardViewModel {
     # fabricated "0s live"). Mirrors DelaySecondsBehindLive's own alive+fresh guard.
     $hasSessionStart = Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'sessionStartEpochSeconds'
     $sessionStartEpochSecondsRaw = if ($hasSessionStart) { $Stats.sessionStartEpochSeconds } else { $null }
-    $isSessionStartNumeric = $hasSessionStart -and (
-        $sessionStartEpochSecondsRaw -is [double] -or $sessionStartEpochSecondsRaw -is [int] -or
-        $sessionStartEpochSecondsRaw -is [long] -or $sessionStartEpochSecondsRaw -is [decimal]
-    )
+    $isSessionStartNumeric = $hasSessionStart -and (Test-DashboardNumber -Value $sessionStartEpochSecondsRaw)
     $liveUptimeSeconds = $null
     if ($PusherProcessAlive -and -not $isStale -and $isSessionStartNumeric) {
         $liveUptimeSeconds = $NowMonotonicSeconds - $sessionStartEpochSecondsRaw
@@ -364,10 +423,7 @@ function Get-DashboardViewModel {
     # only when both are present and numeric (D-13, never fabricated).
     $hasUpdatedEpochSeconds = Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'updatedEpochSeconds'
     $updatedEpochSecondsRaw = if ($hasUpdatedEpochSeconds) { $Stats.updatedEpochSeconds } else { $null }
-    $isUpdatedEpochSecondsNumeric = $hasUpdatedEpochSeconds -and (
-        $updatedEpochSecondsRaw -is [double] -or $updatedEpochSecondsRaw -is [int] -or
-        $updatedEpochSecondsRaw -is [long] -or $updatedEpochSecondsRaw -is [decimal]
-    )
+    $isUpdatedEpochSecondsNumeric = $hasUpdatedEpochSeconds -and (Test-DashboardNumber -Value $updatedEpochSecondsRaw)
     $sessionDurationSeconds = $null
     if ($isUpdatedEpochSecondsNumeric -and $isSessionStartNumeric) {
         $sessionDurationSeconds = $updatedEpochSecondsRaw - $sessionStartEpochSecondsRaw
@@ -384,11 +440,19 @@ function Get-DashboardViewModel {
     # predates the field (D-13).
     $relayProtocol = if (Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'relayProtocol') { $Stats.relayProtocol } else { $null }
 
+    # Unlike Stop and Cut, "Stop now" stays available during a Finish, and also after the
+    # pusher has exited: YouTube still plays the buffer then, and with confirmed delivery the
+    # supervisor starts a pusher just to stop it.
+    $stopNowEnabled = $PusherProcessAlive -or ($relayProtocol -eq 'confirmed')
+
     return [pscustomobject]@{
         ConnectionState          = $connectionState
+        PusherProcessAlive       = $PusherProcessAlive
         StartEnabled             = $startEnabled
         StopEnabled              = $stopEnabled
         CutEnabled               = $cutEnabled
+        StopNowEnabled           = $stopNowEnabled
+        StopNowRequested         = $StopNowRequested
         IsStale                  = $isStale
         SecondsSinceUpdate       = $secondsSinceUpdate
         DelaySecondsBehindLive   = $delaySecondsBehindLive
@@ -412,6 +476,7 @@ function Get-DashboardViewModel {
         NewRecordingDetected     = $newRecordingDetected
         NewRecordingFilePath     = $newRecordingFilePath
         RelayProtocol            = $relayProtocol
+        delivery                 = $delivery
         Reason                   = $reason
     }
 }
@@ -540,10 +605,7 @@ function Get-ProbePanelViewModel {
 
     $hasStaleDeadline = Test-DashboardStatsHasProperty -Stats $ProbeResult -PropertyName 'staleAfterEpochSeconds'
     $staleAfterEpochSeconds = if ($hasStaleDeadline) { $ProbeResult.staleAfterEpochSeconds } else { $null }
-    $isStaleDeadlineNumeric = $hasStaleDeadline -and (
-        $staleAfterEpochSeconds -is [double] -or $staleAfterEpochSeconds -is [int] -or
-        $staleAfterEpochSeconds -is [long] -or $staleAfterEpochSeconds -is [decimal]
-    )
+    $isStaleDeadlineNumeric = $hasStaleDeadline -and (Test-DashboardNumber -Value $staleAfterEpochSeconds)
     $isStale = (-not $isStaleDeadlineNumeric) -or ($NowMonotonicSeconds -gt $staleAfterEpochSeconds)
 
     $lastUpdateAgeSeconds = $null
@@ -726,7 +788,8 @@ function Get-DashboardRouteMatch {
 
     .OUTPUTS
     String: one of 'ApiStats', 'ApiControl', 'ApiConfig', 'ApiConfigRead',
-    'ApiRecordings', 'ApiRecordingsDelete', 'StaticFile', 'MethodNotAllowed'.
+    'ApiRecordings', 'ApiRecordingsDelete', 'ApiYoutubeReconnect' (261101-yrc),
+    'StaticFile', 'MethodNotAllowed'.
     #>
     [CmdletBinding()]
     [OutputType([string])]
@@ -757,6 +820,10 @@ function Get-DashboardRouteMatch {
         }
         '/api/recordings/delete' {
             if ($HttpMethod -eq 'POST') { return 'ApiRecordingsDelete' }
+            return 'MethodNotAllowed'
+        }
+        '/api/youtube-reconnect' {
+            if ($HttpMethod -eq 'POST') { return 'ApiYoutubeReconnect' }
             return 'MethodNotAllowed'
         }
         default {
@@ -862,7 +929,7 @@ function Invoke-DashboardRequestHandler {
     .SYNOPSIS
     The thin edge (05-07 Task 2): reads the request, calls the pure Task 1 functions
     to decide, calls the existing modules (ControlFlag/PusherProcess/StatsStore/Clock/
-    Config, plus cut.ps1's Stop-PusherProcesses) to act, writes the response. All the
+    Config, plus cut.ps1's Invoke-Cut) to act, writes the response. All the
     judgment already lives in tested pure functions -- this function's only job is
     wiring and I/O.
 
@@ -899,6 +966,15 @@ function Invoke-DashboardRequestHandler {
     machine with no resolved NIC (or the dashboard running before this ships) degrades
     to inert -- the entire NIC block in the ApiStats branch is guarded on SrtNicName
     being non-blank, so an absent value behaves exactly like today, pre-260722-xbr.
+
+    261101-yrc: ApiYoutubeReconnect restarts ONE VPS YouTube reader over ssh and is the
+    only arm that waits on the network. It runs synchronously on this single-threaded
+    listener, so /api/stats polls queue behind it: typically 1-3 s, at worst the
+    15 s hard timeout lib/YoutubeReconnect.psm1 hands to Invoke-SshCommand (D-10). In
+    that worst case the browser's 5 s poll timeout shows "lost contact" for a few
+    seconds and the next poll recovers. It logs at Warning when a request is accepted
+    and at Info/Error with the outcome -- rare, operator-initiated, and never the ssh
+    host, user or key path (D-09).
     #>
     [CmdletBinding()]
     param(
@@ -942,7 +1018,8 @@ function Invoke-DashboardRequestHandler {
 
                 $viewModel = Get-DashboardViewModel -ControlFlagDesiredState $desiredState `
                     -PusherProcessAlive $pusherAlive -Stats $stats -NowMonotonicSeconds $nowMonotonicSeconds `
-                    -SessionState $sessionState
+                    -SessionState $sessionState `
+                    -StopNowRequested ((Get-PusherOperatorRequest -ControlFilePath $ControlFilePath) -eq 'stopped-now')
 
                 # 06-06/D-12: fold enabled probe results into this SAME response -- one
                 # poll path, not a second /api/probes route. Read AFTER
@@ -1012,9 +1089,9 @@ function Invoke-DashboardRequestHandler {
                     $action = $null
                 }
 
-                # Explicit allow-list, mirroring ControlFlag.psm1's own
-                # ValidateSet('stopped','streaming') convention (T-05-06) -- an
-                # unrecognised action never reaches either control function.
+                # Explicit allow-list, mirroring ControlFlag.psm1's own ValidateSet
+                # convention (T-05-06) -- an unrecognised action never reaches either
+                # control function.
                 switch ($action) {
                     'start' {
                         Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'streaming'
@@ -1023,18 +1100,21 @@ function Invoke-DashboardRequestHandler {
                             -Bytes (ConvertTo-DashboardJsonBytes -Json '{"success":true}')
                     }
                     'stop' {
-                        Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
+                        Request-PusherFinish -ControlFilePath $ControlFilePath
                         Write-Log -Level Info -Message 'Dashboard control: Stop requested'
                         Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
                             -Bytes (ConvertTo-DashboardJsonBytes -Json '{"success":true}')
                     }
+                    'stop-now' {
+                        # A pusher has to tell the VPS, so it is not killed here.
+                        Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped-now'
+                        Write-Log -Level Warning -Message 'Dashboard control: Stop now requested -- YouTube does not play the rest of the buffer'
+                        Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
+                            -Bytes (ConvertTo-DashboardJsonBytes -Json '{"success":true}')
+                    }
                     'cut' {
-                        # Flag FIRST, then kill -- cut.ps1's header explains why the
-                        # order is load-bearing (a kill-first ordering lets the
-                        # supervisor relaunch the stream the operator just cut). D-08
-                        # is LOCKED: this calls the existing seam, never a second one.
-                        Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
-                        Stop-PusherProcesses -ScriptRoot $ScriptRoot | Out-Null
+                        # D-08: the one existing seam, cut.ps1, which owns the order of flag and kill.
+                        Invoke-Cut -ControlFilePath $ControlFilePath -ScriptRoot $ScriptRoot | Out-Null
                         Write-Log -Level Warning -Message 'Dashboard control: Cut requested -- the un-sent backlog is abandoned'
                         Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
                             -Bytes (ConvertTo-DashboardJsonBytes -Json '{"success":true}')
@@ -1118,6 +1198,7 @@ function Invoke-DashboardRequestHandler {
                 # must never become the place a secret leaks (Test 10's canary).
                 $config = Read-PusherConfig -Path $EnvFilePath
                 $redactedConfig = Get-RedactedConfig -Config $config
+                $redactedConfig | Add-Member -NotePropertyName 'ReconnectChannels' -NotePropertyValue (Get-ReconnectableChannelIds -Config $config)
                 $json = $redactedConfig | ConvertTo-Json -Compress
                 Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
                     -Bytes (ConvertTo-DashboardJsonBytes -Json $json)
@@ -1261,6 +1342,89 @@ function Invoke-DashboardRequestHandler {
                 }
             }
 
+            'ApiYoutubeReconnect' {
+                # 261101-yrc: CSRF gate FIRST, exact copy of ApiControl's check -- nothing
+                # below, not even the body read, runs for a cross-site request (T-yrc-01).
+                $originHeader = $request.Headers['Origin']
+                $secFetchSiteHeader = $request.Headers['Sec-Fetch-Site']
+                if (-not (Test-DashboardRequestOrigin -OriginHeader $originHeader -SecFetchSiteHeader $secFetchSiteHeader -DashboardPort $DashboardPort)) {
+                    Write-DashboardResponseBytes -Response $response -StatusCode 403 -ContentType 'application/json' `
+                        -Bytes (ConvertTo-DashboardJsonBytes -Json '{"error":"forbidden"}')
+                    break
+                }
+
+                $bodyResult = Read-DashboardRequestBody -InputStream $request.InputStream -MaxBodyBytes $script:MaxDashboardRequestBodyBytes
+                if ($bodyResult.TooLarge) {
+                    Write-DashboardResponseBytes -Response $response -StatusCode 413 -ContentType 'application/json' `
+                        -Bytes (ConvertTo-DashboardJsonBytes -Json '{"error":"payload too large"}')
+                    break
+                }
+
+                # D-02: the body only SELECTS a channel. Unparseable, missing, or anything
+                # that is not exactly a listed channel id resolves to $null -> 400. The unit
+                # name used below always comes from the literal list, never from this text.
+                $requestedChannelId = $null
+                try {
+                    $requestedChannelId = [string] ($bodyResult.Body | ConvertFrom-Json).channel
+                } catch {
+                    $requestedChannelId = $null
+                }
+                $youtubeChannel = Resolve-YoutubeReconnectChannel -RequestedChannelId $requestedChannelId
+                if ($null -eq $youtubeChannel) {
+                    Write-DashboardResponseBytes -Response $response -StatusCode 400 -ContentType 'application/json' `
+                        -Bytes (ConvertTo-DashboardJsonBytes -Json '{"error":"invalid channel"}')
+                    break
+                }
+
+                # D-05: the vps-relay probe's ssh settings, read at request time exactly the
+                # way ApiConfigRead reads config. A blank host/user/key path is a setup gap
+                # the operator can fix, so the answer names the missing .env keys.
+                $config = Read-PusherConfig -Path $EnvFilePath
+                $missingSettingNames = Get-MissingVpsSshSettingNames -Config $config
+                if ($missingSettingNames.Count -gt 0) {
+                    $configurationErrorBody = [ordered]@{ error = "VPS ssh access is not configured -- set $($missingSettingNames -join ', ') in .env" }
+                    Write-DashboardResponseBytes -Response $response -StatusCode 503 -ContentType 'application/json' `
+                        -Bytes (ConvertTo-DashboardJsonBytes -Json ($configurationErrorBody | ConvertTo-Json -Compress))
+                    break
+                }
+
+                # D-06: asked for only now, after the 400/503 gates, so only an ACCEPTED
+                # request starts the channel's 30 s window -- and a failed or timed-out
+                # attempt below still waits it out (it may have restarted the unit anyway).
+                $channelLabel = $youtubeChannel.ChannelId.ToUpperInvariant()
+                $cooldownDecision = Request-YoutubeReconnectSlot -ChannelId $youtubeChannel.ChannelId -NowMonotonicSeconds (Get-MonotonicSeconds)
+                if (-not $cooldownDecision.Allowed) {
+                    # Worded by the ATTEMPT, not its result: the earlier one may have failed
+                    # or timed out, and "was reconnected" would then tell the operator a
+                    # fix went through that never did.
+                    $cooldownErrorBody = [ordered]@{
+                        error            = "a reconnect of YouTube $channelLabel was already attempted less than $($cooldownDecision.CooldownSeconds) s ago"
+                        secondsRemaining = $cooldownDecision.SecondsRemaining
+                    }
+                    Write-DashboardResponseBytes -Response $response -StatusCode 429 -ContentType 'application/json' `
+                        -Bytes (ConvertTo-DashboardJsonBytes -Json ($cooldownErrorBody | ConvertTo-Json -Compress))
+                    break
+                }
+
+                # D-09/D-10: logged BEFORE the (bounded, synchronous) ssh call, so the log
+                # shows the request even if the call stalls to its hard timeout.
+                Write-Log -Level Warning -Message "Dashboard control: YouTube reconnect requested channel=$($youtubeChannel.ChannelId) -- that channel's YouTube stream stalls a few seconds"
+                $outcome = Invoke-YoutubeReaderRestart -UnitName $youtubeChannel.UnitName -Config $config
+
+                if (-not $outcome.Succeeded) {
+                    Write-Log -Level Error -Message "Dashboard control: YouTube reconnect failed channel=$($youtubeChannel.ChannelId) -- $($outcome.Error) ($($outcome.Detail))"
+                    $failureBody = [ordered]@{ error = $outcome.Error; detail = $outcome.Detail }
+                    Write-DashboardResponseBytes -Response $response -StatusCode 502 -ContentType 'application/json' `
+                        -Bytes (ConvertTo-DashboardJsonBytes -Json ($failureBody | ConvertTo-Json -Compress))
+                    break
+                }
+
+                Write-Log -Level Info -Message "Dashboard control: YouTube reconnect done channel=$($youtubeChannel.ChannelId) unit=$($youtubeChannel.UnitName) state=$($outcome.UnitState)"
+                $successBody = [ordered]@{ success = $true; channel = $youtubeChannel.ChannelId; unitState = $outcome.UnitState }
+                Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
+                    -Bytes (ConvertTo-DashboardJsonBytes -Json ($successBody | ConvertTo-Json -Compress))
+            }
+
             'StaticFile' {
                 $resolvedPath = Resolve-DashboardStaticPath -RequestPath $urlPath -DashboardRootPath $DashboardRootPath
                 if (-not $resolvedPath -or -not [System.IO.File]::Exists($resolvedPath)) {
@@ -1355,21 +1519,22 @@ function Stop-DashboardListener {
 function Invoke-DashboardListenerLoop {
     <#
     .SYNOPSIS
-    Blocking accept loop: calls Listener.GetContext() and dispatches each request to
-    Invoke-DashboardRequestHandler. Runspace-hosted per 05-01's HOST DECISION
+    Accept loop: waits for a request and dispatches it to Invoke-DashboardRequestHandler.
+    The wait looks every ListenerStopCheckMilliseconds whether the listener still runs: a
+    Stop() that comes just as the loop starts to wait does not wake it (28 of 250 stops right
+    after a request, on a loaded PC), and whoever stops this runspace then waits forever.
+    Runspace-hosted per 05-01's HOST DECISION
     (05-SPIKE-FINDINGS.md) -- the supervisor's main thread spends a pusher run inside
     Wait-PusherProcessExit (supervisor.ps1), waiting on the pusher in 1 s polls with
-    dashboard maintenance between them; a blocking GetContext() there would stop it
+    dashboard maintenance between them; a blocking wait there would stop it
     reacting to the pusher's exit, and a 1 s cadence would delay every request. So this
-    loop gets its OWN execution context (05-09 hosts it in a runspace) and may use the
-    simple blocking .GetContext() call rather than RESEARCH.md Pattern 1's bounded-wait
-    Task.WaitAny interleave -- there is nothing on this thread to starve.
+    loop gets its OWN execution context (05-09 hosts it in a runspace).
 
     -MaxRequests bounds the loop for tests (mirrors Invoke-Supervisor's -MaxTicks seam
     exactly, same reason, same default); 0 (default) means unbounded, the production
     shape.
 
-    GetContext() is wrapped in its OWN try/catch -- 05-01's fault-probe finding: under
+    The wait is wrapped in its OWN try/catch -- 05-01's fault-probe finding: under
     a runspace's default $ErrorActionPreference = 'Continue', an uncaught GetContext()
     exception on a stopped listener is a NON-TERMINATING error and spins forever
     rather than reaching a terminal invocation state. A caught GetContext() exception
@@ -1401,7 +1566,11 @@ function Invoke-DashboardListenerLoop {
     $requestsServed = 0
     while (($MaxRequests -le 0) -or ($requestsServed -lt $MaxRequests)) {
         try {
-            $context = $Listener.GetContext()
+            $contextTask = $Listener.GetContextAsync()
+            while (-not $contextTask.Wait($script:ListenerStopCheckMilliseconds)) {
+                if (-not $Listener.IsListening) { return }
+            }
+            $context = $contextTask.Result
         } catch {
             # A stopped/closed/faulted listener surfaces here -- this is the normal
             # shutdown path (05-01 fault-probe finding), not a scary error. Return

@@ -2,11 +2,17 @@
 
 > A free, open-source Windows service that makes church livestreams
 > outage-proof. OBS records the service to a local file on disk and never
-> touches the network; a small pusher service tails that growing file and
-> pushes it to a relay VPS, which fans it out to YouTube. Any network,
-> router, or relay outage means zero content loss -- the disk file is the
-> buffer, and the pusher resumes from the exact byte offset it left off at,
-> catching up faster than realtime so the stream stays gap-free.
+> touches the network; a small pusher service reads that growing file and
+> sends it to a relay VPS, which feeds one to four YouTube channels. The relay
+> confirms every byte it has stored, so after an outage the pusher continues
+> from the first byte the relay does not have. The relay plays about four
+> minutes behind; viewers notice an outage only when it lasts longer than that.
+
+The confirmed transport (RELAY_PROTOCOL=confirmed) is new. In a test with real
+4K video, a 30-second outage and a 40-second buffer, 2250 of 2250 frames
+arrived and the longest pause was 0.7 seconds. It has not carried a real
+service yet. The figures and the chart from 2026-08-16 on the page belong to
+the older tcp transport.
 
 Licensed under the AGPL-3.0. Built by church members of LOGINGRUPA Ltd. at
 Spirit and Truth city church, Lielvarde, Latvia.
@@ -20,9 +26,10 @@ Spirit and Truth city church, Lielvarde, Latvia.
 ## Page sections
 
 - [The problem](https://logingrupa.github.io/outage-proof-livestream/#problem): why a dropped connection normally means lost stream content
-- [How it works](https://logingrupa.github.io/outage-proof-livestream/#how-it-works): the disk-file-as-buffer architecture and byte-offset resume
+- [How it works](https://logingrupa.github.io/outage-proof-livestream/#how-it-works): the disk file as the buffer, confirmed bytes, and the relay's four-minute buffer
+- [Dashboard](https://logingrupa.github.io/outage-proof-livestream/#dashboard): screenshots from a test run, and figures from one real service on the older transport
 - [Quickstart](https://logingrupa.github.io/outage-proof-livestream/#quickstart): install steps for the church PC and the relay VPS
-- [Transport choice](https://logingrupa.github.io/outage-proof-livestream/#transport): tcp (default) vs srt (advanced), and why
+- [Transport choice](https://logingrupa.github.io/outage-proof-livestream/#transport): confirmed (new installs), tcp and srt (older), and why
 - [Requirements](https://logingrupa.github.io/outage-proof-livestream/#requirements): what the church PC and the relay VPS each need
 - [FAQ](https://logingrupa.github.io/outage-proof-livestream/#faq): common volunteer questions, answered
 - [Mission](https://logingrupa.github.io/outage-proof-livestream/#mission): why this project exists and who built it

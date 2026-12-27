@@ -6,7 +6,10 @@
 # violation on open fails loud -- throws with the offending path, never a silent
 # retry (D-02).
 #
-# Exports: Open-TailerFileStream, Read-StableChunk, Close-Tailer
+# Read-AvailableBytes is the byte-exact read for RELAY_PROTOCOL=confirmed: that transport
+# resumes at any byte, so it needs no packet alignment and sends the final partial packet.
+#
+# Exports: Open-TailerFileStream, Read-StableChunk, Read-AvailableBytes, Close-Tailer
 
 Set-StrictMode -Version Latest
 
@@ -151,6 +154,27 @@ function Read-StableChunk {
     return @{ HasStableData = $true; NewObservedLength = $currentLength; Bytes = $buffer }
 }
 
+function Read-AvailableBytes {
+    <#
+    .SYNOPSIS
+    Reads up to MaximumBytes from Position, whatever the packet alignment. Returns an empty
+    array at the end of the file.
+    #>
+    [CmdletBinding()]
+    [OutputType([byte[]])]
+    param(
+        [Parameter(Mandatory)] [System.IO.FileStream] $FileStream,
+        [Parameter(Mandatory)] [long] $Position,
+        [Parameter(Mandatory)] [int] $MaximumBytes
+    )
+
+    $FileStream.Seek($Position, [System.IO.SeekOrigin]::Begin) | Out-Null
+    $buffer = [byte[]]::new($MaximumBytes)
+    $bytesRead = $FileStream.Read($buffer, 0, $MaximumBytes)
+    if ($bytesRead -lt $MaximumBytes) { [System.Array]::Resize([ref] $buffer, $bytesRead) }
+    return , $buffer
+}
+
 function Close-Tailer {
     <#
     .SYNOPSIS
@@ -164,4 +188,4 @@ function Close-Tailer {
     $FileStream.Dispose()
 }
 
-Export-ModuleMember -Function Open-TailerFileStream, Read-StableChunk, Close-Tailer
+Export-ModuleMember -Function Open-TailerFileStream, Read-StableChunk, Read-AvailableBytes, Close-Tailer

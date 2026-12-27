@@ -77,6 +77,35 @@ Describe 'New-TestTunedPusherCopy production isolation (261018, Pusher mutex sco
     }
 }
 
+Describe 'Test-DeliveredPrefixIntact: which missing packets count as loss' -Tag 'Quick' {
+    BeforeAll {
+        Import-Module (Join-Path $PSScriptRoot 'TestHelpers.psm1') -Force
+
+        function New-PacketFile([string] $Path, [int[]] $PacketIds) {
+            $bytes = foreach ($packetId in $PacketIds) { 0x47; ($packetId -shr 8); ($packetId -band 0xFF); @(0) * 185 }
+            [System.IO.File]::WriteAllBytes($Path, [byte[]] $bytes)
+        }
+        $script:VideoPacketIds = @(0x100) * 100
+        $script:ReceivedPath = Join-Path $TestDrive 'received.ts'
+        New-PacketFile -Path $script:ReceivedPath -PacketIds $script:VideoPacketIds
+    }
+
+    It 'accepts a receiver that lacks only the last stream tables' {
+        $sourcePath = Join-Path $TestDrive 'source-tables.ts'
+        New-PacketFile -Path $sourcePath -PacketIds ($script:VideoPacketIds + @(0x11, 0x0, 0x1000))
+
+        Test-DeliveredPrefixIntact -SourcePath $sourcePath -ReceivedPath $script:ReceivedPath -ExpectedDeliveredLength (103 * 188) | Should -BeTrue
+    }
+
+    It 'reports a single missing video packet as under-delivery' {
+        $sourcePath = Join-Path $TestDrive 'source-video.ts'
+        New-PacketFile -Path $sourcePath -PacketIds ($script:VideoPacketIds + @(0x100))
+
+        { Test-DeliveredPrefixIntact -SourcePath $sourcePath -ReceivedPath $script:ReceivedPath -ExpectedDeliveredLength (101 * 188) } |
+            Should -Throw '*UNDER-DELIVERY*'
+    }
+}
+
 Describe 'Start-SrtListener stderr capture (the receiver-side witness)' -Tag 'Integration' {
 
     BeforeEach {
@@ -100,11 +129,10 @@ Describe 'Start-SrtListener stderr capture (the receiver-side witness)' -Tag 'In
         $receivedPath = Join-Path $workDirectory 'received.ts'
         New-SampleMpegtsFile -OutputPath $samplePath -DurationSeconds 3 | Out-Null
 
-        $listenPort = Get-Random -Minimum 20000 -Maximum 40000
+        $listenPort = Get-FreeRelayPort
         $listenerHandle = Start-SrtListener -Port $listenPort -OutputPath $receivedPath
 
         try {
-            Start-Sleep -Seconds 2   # let the listener bind before the caller connects
 
             # transtype=file MUST mirror Start-SrtListener's default (and
             # Build-FfmpegArguments'). SRT rejects a mode mismatch at handshake

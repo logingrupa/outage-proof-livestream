@@ -230,7 +230,16 @@ $holdStatement
             return $childProcess
         }
 
-        function Wait-ForReadyFile {
+        function Wait-ForAbandonedMutex {
+        # Windows releases a dead process's mutex a moment (measured: up to 31 ms) after the
+        # process itself counts as exited.
+        param([Parameter(Mandatory)] [string] $MutexName)
+
+        $deadline = [DateTime]::UtcNow.AddSeconds(2)
+        while ((Test-SingleInstanceMutexHeld -MutexName $MutexName) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+    }
+
+    function Wait-ForReadyFile {
             param([Parameter(Mandatory)] [string] $ReadyFilePath, [int] $TimeoutSeconds = 30)
 
             $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -338,6 +347,7 @@ $holdStatement
                 Stop-Process -Id $child.Id -Force -ErrorAction SilentlyContinue
             }
             Wait-Process -Id $child.Id -Timeout 30
+            Wait-ForAbandonedMutex -MutexName $mutexName
 
             Test-SingleInstanceMutexHeld -MutexName $mutexName | Should -BeFalse
             Test-SingleInstanceMutexHeld -MutexName $mutexName | Should -BeFalse
@@ -355,6 +365,7 @@ $holdStatement
             $child = Start-MutexChildProcess -MutexName $mutexName -ReadyFilePath $readyFilePath -HoldBehavior ExitWithoutRelease
             Wait-ForReadyFile -ReadyFilePath $readyFilePath
             Wait-Process -Id $child.Id -Timeout 30
+            Wait-ForAbandonedMutex -MutexName $mutexName
 
             Test-SingleInstanceMutexHeld -MutexName $mutexName | Should -BeFalse
         } finally {

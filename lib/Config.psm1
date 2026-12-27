@@ -70,14 +70,20 @@ $script:ConfigSchema = @(
     @{ EnvKey = 'RECORDING_FILENAME_GLOB';               Property = 'RecordingFilenameGlob';               Type = 'string'; Default = '*.ts' }
     @{ EnvKey = 'RELAY_HOST';                            Property = 'RelayHost';                           Type = 'string'; Default = '127.0.0.1' }
     @{ EnvKey = 'RELAY_PORT';                            Property = 'RelayPort';                           Type = 'int';    Default = 8890 }
-    # RELAY_PROTOCOL: 'tcp' (default) or 'srt' (advanced, needs a libsrt-enabled ffmpeg on
-    # both ends). 'tcp' is the default because plain TCP's own congestion control paces the
-    # send, which replaces SRT file-mode's retransmission-based recovery -- on an
+    # RELAY_PROTOCOL: 'confirmed', 'tcp' or 'srt'. The default stays 'tcp', because it is what
+    # an existing .env without this line has always meant, and that install's relay server
+    # does not speak 'confirmed'. New installs get 'confirmed': install.ps1 writes the line
+    # into the .env it creates. 'confirmed' sends the recording's
+    # raw bytes and counts only what the VPS reports as stored; it needs the receiver in
+    # tools/smooth-relay/smooth-receiver.py (docs/confirmed-delivery-plan.md). The other two
+    # push through ffmpeg and stay until two services have passed on 'confirmed'.
+    # 'srt' needs a libsrt-enabled ffmpeg on both ends. 'tcp' replaced it as the older
+    # default because plain TCP's own congestion control paces the send, which replaces SRT file-mode's retransmission-based recovery -- on an
     # uncontrolled network path that retransmission behaviour can feed back on itself into a
     # storm: loss triggers retransmits, retransmits add load, more load causes more loss.
     # That is exactly what happened in production on 2026-07-26, which is why 'tcp' became
-    # the safer default rather than merely an alternative. With 'tcp' every SRT_* knob and
-    # LATENCY_MICROSECONDS is ignored by Build-FfmpegArguments.
+    # the safer choice of the two. With 'tcp' or 'confirmed' every SRT_* knob and
+    # LATENCY_MICROSECONDS is ignored.
     @{ EnvKey = 'RELAY_PROTOCOL';                        Property = 'RelayProtocol';                       Type = 'string'; Default = 'tcp' }
     # --- Probe framework, off by default (D-14/MON-03). PROBE_VPS_ENABLED is the FIRST
     # schema row to use Type = 'bool' -- ConvertTo-CoercedConfigValue's [bool]::Parse case
@@ -200,6 +206,19 @@ $script:ConfigSchema = @(
     # configuration for a standard single-uplink install.
     @{ EnvKey = 'VPS_ROUTE_PREFIX';                      Property = 'VpsRoutePrefix';                      Type = 'string'; Default = '' }
     @{ EnvKey = 'VPS_ROUTE_NEXT_HOP';                    Property = 'VpsRouteNextHop';                     Type = 'string'; Default = '' }
+    # TUNNEL_*: the ssh tunnel to the relay server, read and checked by TunnelSettings.psm1.
+    # No defaults, because every relay server is somebody's own; 0 and blank mean "not set".
+    # TUNNEL_SSH_IDENTITY_FILE is a file PATH, not key material, so it is not redacted.
+    @{ EnvKey = 'TUNNEL_VPS_HOST';                       Property = 'TunnelVpsHost';                       Type = 'string'; Default = '' }
+    @{ EnvKey = 'TUNNEL_VPS_USER';                       Property = 'TunnelVpsUser';                       Type = 'string'; Default = '' }
+    @{ EnvKey = 'TUNNEL_SSH_IDENTITY_FILE';              Property = 'TunnelSshIdentityFile';               Type = 'string'; Default = '' }
+    @{ EnvKey = 'TUNNEL_VPS_PORT';                        Property = 'TunnelVpsPort';                       Type = 'int';    Default = 0 }
+    @{ EnvKey = 'TUNNEL_LOCAL_PORT';                      Property = 'TunnelLocalPort';                     Type = 'int';    Default = 0 }
+    @{ EnvKey = 'TUNNEL_REMOTE_PORT';                     Property = 'TunnelRemotePort';                    Type = 'int';    Default = 0 }
+    # TUNNEL_INTERFACE_ALIAS: the only network adapter the tunnel may use, by its Windows
+    # name. ssh binds to that adapter's IPv4 address, and without one the tunnel waits. For
+    # a PC whose other adapter must stay free, e.g. for network audio. Blank = Windows chooses.
+    @{ EnvKey = 'TUNNEL_INTERFACE_ALIAS';                Property = 'TunnelInterfaceAlias';                Type = 'string'; Default = '' }
 
     # --- Internal safety constants, code-default only, NEVER read from .env (D-06) ---
     @{ EnvKey = $null; Property = 'StateFilePath';                         Type = 'string'; Default = 'state/offset.json' }
@@ -218,6 +237,11 @@ $script:ConfigSchema = @(
     @{ EnvKey = $null; Property = 'FfmpegCrashRestartDelayMilliseconds';   Type = 'int';    Default = 200 }
     @{ EnvKey = $null; Property = 'ResumeMarginFloorBytes';                Type = 'int';    Default = 65424 }
     @{ EnvKey = $null; Property = 'ResumeMarginCeilingBytes';              Type = 'int';    Default = 2097152 }
+    # Fixed resume margin for RELAY_PROTOCOL=tcp: ssh -L accepts bytes locally long before
+    # the VPS has them, and keeps accepting while the VPS refuses the forward. Measured on
+    # 2026-12-27: ~10.7 MB lost when the link died, up to ~9 MB accepted by a refused
+    # forward. 89240 * 188 bytes, ~16 MB (~5 s of a 26 Mbit/s recording).
+    @{ EnvKey = $null; Property = 'TcpResumeMarginBytes';                  Type = 'int';    Default = 16777120 }
     @{ EnvKey = $null; Property = 'SustainedHealthyWindowSeconds';         Type = 'int';    Default = 45 }
     @{ EnvKey = $null; Property = 'SrtConnectionTimeoutMicroseconds';      Type = 'int';    Default = 3000000 }
     @{ EnvKey = $null; Property = 'NetworkDeathDetectionDelaySeconds';     Type = 'double'; Default = 10.0 }
@@ -680,8 +704,8 @@ function Test-PusherConfig {
     # test precedent passes only the three original keys), so a missing RelayProtocol means
     # "schema default", never a validation problem.
     $relayProtocolProperty = $Config.PSObject.Properties['RelayProtocol']
-    if ($null -ne $relayProtocolProperty -and $relayProtocolProperty.Value -notin @('srt', 'tcp')) {
-        $problems.Add("RELAY_PROTOCOL '$($relayProtocolProperty.Value)' is not supported (must be 'srt' or 'tcp')")
+    if ($null -ne $relayProtocolProperty -and $relayProtocolProperty.Value -notin @('confirmed', 'tcp', 'srt')) {
+        $problems.Add("RELAY_PROTOCOL '$($relayProtocolProperty.Value)' is not supported (must be 'confirmed', 'tcp' or 'srt')")
     }
 
     # DIAL-02 bounds (CR-01): the same clamps Read-LiveTunableOverrides applies on the

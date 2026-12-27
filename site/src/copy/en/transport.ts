@@ -2,21 +2,27 @@ import type { TransportCopy } from '../types'
 
 export const transport: TransportCopy = {
   heading: 'Choosing a transport',
-  lead: 'Two ways to get bytes from the church PC to the relay.',
+  lead: 'Three ways to get bytes from the church PC to the relay. Only one of them knows what arrived.',
   rows: [
     {
-      transport: 'tcp',
-      status: 'Default, recommended',
+      transport: 'confirmed',
+      status: 'For new installs',
       notes:
-        "Plain TCP; the kernel's own congestion control paces the send. No libsrt build needed on either end. Works through NAT with a single forwarded port.",
+        'The relay confirms every byte it has stored, and the dashboard shows it. Runs through an ssh tunnel, so the relay port is never open to the internet. Tested on our own machines, not yet used in a real service.',
+    },
+    {
+      transport: 'tcp',
+      status: 'Older',
+      notes:
+        'ffmpeg pushes over plain TCP. It has carried our real services. It cannot tell what reached the relay, and the dashboard says so.',
     },
     {
       transport: 'srt',
-      status: 'Advanced',
+      status: 'Older, advanced',
       notes:
-        'Needs a libsrt-enabled ffmpeg on both ends. Rides UDP. Requires transtype=file on both the pusher and the relay listener -- a mismatch is rejected at handshake.',
+        'Rides UDP and needs a libsrt-enabled ffmpeg on both ends, with transtype=file on both. A mismatch is rejected at handshake. It has the same blind spot as tcp.',
     },
   ],
   defaultReason:
-    "tcp is the default because an uncontrolled UDP path can let SRT's file-mode retransmission feed back on itself: packet loss triggers retransmits, retransmits add more load, more load causes more loss. TCP's own congestion control has no such failure mode, so it is the safer default for anyone starting from scratch. srt remains available for setups that specifically need it, as long as both ends are kept in file mode.",
+    'With tcp and srt, a byte counts as sent when it leaves the church PC, even if it never arrives. With confirmed, it counts only after the relay has written it to disk. The PC and the relay must use the same transport. An existing install without a RELAY_PROTOCOL line stays on tcp until you update its relay and add RELAY_PROTOCOL=confirmed.',
 }

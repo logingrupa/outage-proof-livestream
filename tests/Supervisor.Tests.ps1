@@ -90,12 +90,19 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
             $decision.Reason | Should -Not -BeNullOrEmpty
         }
 
+        It 'stays down on exit 5 (Stop now) and never calls it a clean finish' {
+            $decision = Get-SupervisorExitDecision -ExitCode 5
+
+            $decision.Action | Should -Be 'StayDown'
+            $decision.ExitReasonToken | Should -Be 'stopped-now'
+        }
+
         It 'relaunches on exit 1 (crash)' {
             (Get-SupervisorExitDecision -ExitCode 1).Action | Should -Be 'Relaunch'
         }
 
         It 'relaunches on any other non-zero exit code (crash), excluding exit 3 which is now a documented StayDown token' {
-            foreach ($crashExitCode in @(5, 42, 255, -1, -1073741819)) {
+            foreach ($crashExitCode in @(6, 42, 255, -1, -1073741819)) {
                 (Get-SupervisorExitDecision -ExitCode $crashExitCode).Action |
                     Should -Be 'Relaunch' -Because "exit $crashExitCode is an uncaught throw, not a documented clean/config/undelivered-backlog exit"
             }
@@ -120,9 +127,79 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
         }
 
         It 'ExitReasonToken (260718-epo): any other exit code -> crash (3 excluded -- it is now a documented StayDown token)' {
-            foreach ($crashExitCode in @(1, 5, 42, 255, -1)) {
+            foreach ($crashExitCode in @(1, 6, 42, 255, -1)) {
                 (Get-SupervisorExitDecision -ExitCode $crashExitCode).ExitReasonToken | Should -Be 'crash'
             }
+        }
+    }
+
+    Context 'A confirmed pusher and the control flag' {
+
+        BeforeEach { Mock Start-Sleep { } }
+
+        It 'relaunches a pusher that died while finishing, and stops once Finish is done' {
+            Import-Module (Join-Path $PSScriptRoot '../lib/DeliveryMarkers.psm1')
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'
+            $script:MarkerDirectory = Split-Path -Parent $script:ControlFilePath
+            Set-DeliveryMarker -StateDirectory $script:MarkerDirectory -Kind FinishPending
+            $script:LaunchCount = 0
+            Mock Start-PusherProcess {
+                $script:LaunchCount++
+                if ($script:LaunchCount -eq 1) { return New-FakePusherProcess -ExitCode 1 }
+                Clear-DeliveryMarker -StateDirectory $script:MarkerDirectory -Kind FinishPending
+                return New-FakePusherProcess -ExitCode 0
+            }
+
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 5 -RelayProtocol 'confirmed'
+
+            $script:LaunchCount | Should -Be 2
+        }
+
+        It 'does not relaunch over and over when a finishing pusher rejects its configuration (exit 2)' {
+            Import-Module (Join-Path $PSScriptRoot '../lib/DeliveryMarkers.psm1')
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'
+            Set-DeliveryMarker -StateDirectory (Split-Path -Parent $script:ControlFilePath) -Kind FinishPending
+            Mock Start-PusherProcess { New-FakePusherProcess -ExitCode 2 }
+
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 4 -RelayProtocol 'confirmed'
+
+            Should -Invoke Start-PusherProcess -Times 1 -Exactly
+        }
+
+        It 'keeps a Start pressed while the pusher was ending, and launches again' {
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
+            $script:LaunchCount = 0
+            Mock Start-PusherProcess {
+                $script:LaunchCount++
+                if ($script:LaunchCount -eq 1) { Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming' }
+                return New-FakePusherProcess -ExitCode 0
+            }
+
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 5 -RelayProtocol 'confirmed'
+
+            $script:LaunchCount | Should -Be 2
+        }
+    }
+
+    Context 'Stop now with no pusher running (YouTube still plays the buffer after Finish)' {
+
+        BeforeEach {
+            Mock Start-Sleep { }
+            Mock Start-PusherProcess { New-FakePusherProcess -ExitCode 5 }
+            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped-now'
+        }
+
+        It 'starts one pusher to tell the VPS, then sets the flag to stopped' {
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 3 -RelayProtocol 'confirmed'
+
+            Should -Invoke Start-PusherProcess -Times 1 -Exactly
+            Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'stopped'
+        }
+
+        It 'starts nothing for RELAY_PROTOCOL=tcp, whose pusher would send the backlog' {
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 3 -RelayProtocol 'tcp'
+
+            Should -Invoke Start-PusherProcess -Times 0 -Exactly
         }
     }
 
