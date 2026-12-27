@@ -21,7 +21,7 @@ export const quickstart: QuickstartCopy = {
         },
         {
           prose:
-            'Copy .env.example to .env. Set RECORDING_FOLDER_PATH to the folder OBS records .ts files into, RELAY_PROTOCOL=confirmed, RELAY_HOST=127.0.0.1, and RELAY_PORT and TUNNEL_LOCAL_PORT to the same free port. The other TUNNEL_ lines name your VPS, its ssh port and user, the key file, the relay port on the VPS and the network adapter to use.',
+            'Copy .env.example to .env. Set RECORDING_FOLDER_PATH to the folder OBS records .ts files into, TUNNEL_VPS_HOST to the address of your VPS, TUNNEL_VPS_USER to relay-tunnel, TUNNEL_SSH_IDENTITY_FILE to the full path of relay-key, and RELAY_PORT to 8891. If ssh on your VPS does not use port 22, set TUNNEL_VPS_PORT too.',
           command: 'copy .env.example .env',
         },
         {
@@ -30,7 +30,7 @@ export const quickstart: QuickstartCopy = {
           command: '.\\install.ps1',
         },
         {
-          prose: 'Register the tunnel, which also starts at boot.',
+          prose: 'Register the tunnel, which also starts at boot. It finds the network adapter that reaches your VPS and keeps the stream on it.',
           command: '.\\install.ps1 -RegisterTunnel',
         },
       ],

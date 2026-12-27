@@ -28,9 +28,16 @@ Describe 'Dashboard page' -Tag 'Quick' {
 
         It 'has a field for every setting and a line for every fact' {
             $settings = [regex]::Matches($script:AppJs, '(?m)^    ([A-Z_]+): "') | ForEach-Object { "setting-$($_.Groups[1].Value)" }
-            $settings.Count | Should -Be 9
-            $facts = 'state', 'transport', 'file', 'bytes', 'ack', 'network-card', 'reconnects', 'cause', 'uptime' | ForEach-Object { "fact-$_" }
+            $settings.Count | Should -Be 6
+            $facts = 'state', 'file', 'bytes', 'ack', 'network-card', 'reconnects', 'cause', 'uptime' | ForEach-Object { "fact-$_" }
             foreach ($id in @($settings) + $facts) { $script:Html | Should -Match "id=`"$id`"" }
+        }
+
+        It 'offers only settings that Config.psm1 knows, or every Save would be refused' {
+            $schema = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../lib/Config.psm1') -Raw
+            foreach ($match in [regex]::Matches($script:AppJs, '(?m)^    ([A-Z_]+): "(\w+)"')) {
+                $schema | Should -Match "EnvKey = '$($match.Groups[1].Value)';\s+Property = '$($match.Groups[2].Value)'"
+            }
         }
 
         It 'has the four buttons in the planned order, all disabled until the server has answered' {

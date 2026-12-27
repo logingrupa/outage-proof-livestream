@@ -7,7 +7,7 @@ stops relaunching the pusher -- including mid-crash-loop, which is exactly when 
 operator most needs a stop to be obeyed. Phase 5's dashboard Stop button writes this
 same flag through this same module.
 
--Now is the dashboard's Stop now: with RELAY_PROTOCOL=confirmed both YouTube channels stop
+-Now is the dashboard's Stop now: both YouTube channels stop
 within seconds and what is still buffered is not played. With the older transports it is an
 ordinary stop.
 

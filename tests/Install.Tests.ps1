@@ -66,8 +66,6 @@ Describe 'install.ps1' -Tag 'Quick' {
         It 'returns an actionable "re-run as Administrator" problem when not elevated' {
             Mock Test-IsElevatedProcess { $false }
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
 
             $problems = Test-InstallPrerequisites
 
@@ -77,40 +75,15 @@ Describe 'install.ps1' -Tag 'Quick' {
         It 'returns a specific problem when pwsh is not found' {
             Mock Test-IsElevatedProcess { $true }
             Mock Get-Command { $null } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
 
             $problems = Test-InstallPrerequisites
 
             ($problems | Where-Object { $_ -match 'pwsh' }) | Should -Not -BeNullOrEmpty
         }
 
-        It 'returns a specific problem when ffmpeg is not found' {
-            Mock Test-IsElevatedProcess { $true }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { $null } -ParameterFilter { $Name -eq 'ffmpeg' }
-
-            $problems = Test-InstallPrerequisites
-
-            ($problems | Where-Object { $_ -match 'ffmpeg' }) | Should -Not -BeNullOrEmpty
-        }
-
-        It 'returns a specific problem when ffmpeg lists no srt protocol support' {
-            Mock Test-IsElevatedProcess { $true }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: file, http, rtmp' }
-
-            $problems = Test-InstallPrerequisites
-
-            ($problems | Where-Object { $_ -match 'srt' }) | Should -Not -BeNullOrEmpty
-        }
-
         It 'returns an empty problems list for a fully valid mocked environment' {
             Mock Test-IsElevatedProcess { $true }
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
 
             # Plain assignment, no @() wrapper around the call (unary-comma contract).
             $problems = Test-InstallPrerequisites
@@ -125,8 +98,6 @@ Describe 'install.ps1' -Tag 'Quick' {
         It 'includes the operator-account problem when Get-OperatorAccountProblem reports one' {
             Mock Test-IsElevatedProcess { $true }
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
             Mock Get-OperatorAccountProblem { 'operator problem' }
 
             $problems = Test-InstallPrerequisites -OperatorUserName 'TESTPC\operator'
@@ -185,8 +156,6 @@ Describe 'install.ps1' -Tag 'Quick' {
         It 'Test-InstallPrerequisites keeps its never-throws contract and lists the blank account as a problem' {
             Mock Test-IsElevatedProcess { $true }
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
 
             $problems = Test-InstallPrerequisites -OperatorUserName ''
 
@@ -219,8 +188,6 @@ Describe 'install.ps1' -Tag 'Quick' {
         BeforeEach {
             Mock Test-IsElevatedProcess { $true }
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
             Mock Get-ScheduledTask { $null }
             Mock Register-ScheduledTask { }
             Mock Get-OperatorAccountProblem { '' }
@@ -299,8 +266,6 @@ Describe 'install.ps1' -Tag 'Quick' {
 
         BeforeEach {
             Mock Get-Command { [pscustomobject]@{ Source = 'C:\pwsh\pwsh.exe' } } -ParameterFilter { $Name -eq 'pwsh.exe' }
-            Mock Get-Command { [pscustomobject]@{ Source = 'C:\ffmpeg\ffmpeg.exe' } } -ParameterFilter { $Name -eq 'ffmpeg' }
-            Mock Get-FfmpegProtocolsOutput { 'Supported protocols: ... srt ...' }
             Mock Get-ScheduledTask { $null }
             Mock Register-ScheduledTask { }
             Mock Get-OperatorAccountProblem { '' }
@@ -547,7 +512,7 @@ Describe 'install.ps1' -Tag 'Quick' {
             Mock Register-ScheduledTask { }
 
             # No test in this Context may read the operator's real .env.
-            $script:TunnelSettings = [pscustomobject]@{ VpsHost = '203.0.113.20'; VpsUser = 'relay'; SshPort = 22; LocalPort = 9000; RemotePort = 9001; IdentityFile = 'C:\keys\tunnel'; InterfaceAlias = 'Ethernet 2'; RelayProtocol = 'confirmed' }
+            $script:TunnelSettings = [pscustomobject]@{ VpsHost = '203.0.113.20'; VpsUser = 'relay'; SshPort = 22; LocalPort = 9000; RemotePort = 9001; IdentityFile = 'C:\keys\tunnel'; InterfaceAlias = 'Ethernet 2' }
             Mock Read-TunnelSettings { $script:TunnelSettings }
 
             # The guard added for QH6-01 requires the tunnel helper script to exist
@@ -572,7 +537,7 @@ Describe 'install.ps1' -Tag 'Quick' {
         }
 
         It 'still results in exactly one registration per call when an existing task of the same name is found (idempotent rerun, no duplicate, no throw)' {
-            Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'GaplessTcpRelayTunnel' } }
+            Mock Get-ScheduledTask { [pscustomobject]@{ TaskName = 'GaplessTcpRelayTunnel'; Actions = @([pscustomobject]@{ Arguments = '-File "x.ps1"' }) } }
 
             { Register-TunnelScheduledTask -ScriptRoot $TestDrive } | Should -Not -Throw
             { Register-TunnelScheduledTask -ScriptRoot $TestDrive } | Should -Not -Throw
@@ -690,7 +655,7 @@ Describe 'install.ps1' -Tag 'Quick' {
                 Mock Write-Log { $script:loggedEntries.Add([pscustomobject]@{ Level = $Level; Message = $Message }) }
             }
 
-            It 'registers the script without arguments, because it reads .env itself' {
+            It 'registers the script without arguments when .env says everything' {
                 $script:capturedAction = $null
                 Mock Register-ScheduledTask -MockWith { $script:capturedAction = $Action }
 
@@ -708,18 +673,41 @@ Describe 'install.ps1' -Tag 'Quick' {
                 @($script:loggedEntries | Where-Object { $_.Level -eq 'Error' -and $_.Message -match 'TUNNEL_VPS_PORT=' }).Count | Should -Be 1
             }
 
-            It 'no adapter with RELAY_PROTOCOL=<Protocol> -> registered: <IsRegistered>' -ForEach @(
-                @{ Protocol = 'confirmed'; IsRegistered = $false; Level = 'Error' }
-                @{ Protocol = 'tcp'; IsRegistered = $true; Level = 'Warning' }
-            ) {
+            It 'an upgrade without TUNNEL_ lines keeps the old task''s host, user and key, and ties the tunnel to the adapter that reaches the relay' {
+                [System.IO.File]::WriteAllText((Join-Path $TestDrive '.env'), "RELAY_PORT=9000`nPROBE_VPS_SSH_PORT=2222`nRELAY_PROTOCOL=tcp`n")
+                Mock Get-ScheduledTask {
+                    [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = '-NoProfile -File "C:\kit\tcp-relay-tunnel.ps1" -VpsHost 203.0.113.20 -VpsUser relay -IdentityFile "C:\my keys\tunnel"' }) }
+                }
+                Mock Read-TunnelSettings { Import-Module (Join-Path $PSScriptRoot '../lib/TunnelSettings.psm1'); & (Get-Module TunnelSettings) { param($Path, $Given) Read-TunnelSettings -EnvFilePath $Path -Overrides $Given } $EnvFilePath $Overrides }
+                Mock Find-NetRoute { [pscustomobject]@{ InterfaceAlias = 'Ethernet 7' } }
+                $script:capturedAction = $null
+                Mock Register-ScheduledTask -MockWith { $script:capturedAction = $Action }
+
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $true
+
+                $script:capturedAction.Arguments | Should -BeLike '*.ps1" -VpsHost "203.0.113.20" -VpsUser "relay" -IdentityFile "C:\my keys\tunnel" -InterfaceAlias "Ethernet 7"'
+                Should -Invoke Find-NetRoute -Times 1 -Exactly -ParameterFilter { $RemoteIPAddress -eq '203.0.113.20' }
+            }
+
+            It 'a value in .env wins over the one in the old task' {
+                $envPath = Join-Path $TestDrive 'wins.env'
+                [System.IO.File]::WriteAllText($envPath, "TUNNEL_VPS_HOST=203.0.113.50`n")
+                $existingTask = [pscustomobject]@{ Actions = @([pscustomobject]@{ Arguments = '-File "x.ps1" -VpsHost 203.0.113.20 -VpsUser relay' }) }
+
+                $taskArguments = Get-TunnelTaskArguments -ExistingTask $existingTask -EnvFilePath $envPath
+
+                $taskArguments.Keys | Should -Be @('VpsUser')
+                $taskArguments.VpsUser | Should -BeExactly 'relay'
+            }
+
+            It 'no adapter reaches the relay -> nothing registered, and the Error says what to do' {
                 $script:TunnelSettings.InterfaceAlias = ''
-                $script:TunnelSettings.RelayProtocol = $Protocol
+                Mock Find-NetRoute { throw 'simulated: no route' }
 
-                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $IsRegistered
+                Register-TunnelScheduledTask -ScriptRoot $TestDrive | Should -BeExactly $false
 
-                Should -Invoke Register-ScheduledTask -Times ([int] $IsRegistered) -Exactly
-                $expectedLevel = $Level
-                @($script:loggedEntries | Where-Object { $_.Level -eq $expectedLevel -and $_.Message -match 'TUNNEL_INTERFACE_ALIAS is blank' }).Count | Should -Be 1
+                Should -Invoke Register-ScheduledTask -Times 0 -Exactly
+                @($script:loggedEntries | Where-Object { $_.Level -eq 'Error' -and $_.Message -match 'TUNNEL_INTERFACE_ALIAS' }).Count | Should -Be 1
             }
 
             It 'no key file -> registered with a Warning' {
@@ -967,32 +955,7 @@ Describe 'install.ps1' -Tag 'Quick' {
             Initialize-PusherEnvFile -ScriptRoot $script:EnvTestRoot
 
             Test-Path -LiteralPath (Join-Path $script:EnvTestRoot '.env') | Should -BeTrue
-            @(Get-Content -LiteralPath (Join-Path $script:EnvTestRoot '.env')) | Should -Be @('RELAY_HOST=127.0.0.1', 'RELAY_PROTOCOL=confirmed')
-        }
-
-        It 'a new .env says confirmed exactly once, whatever the template says' {
-            [System.IO.File]::WriteAllText((Join-Path $script:EnvTestRoot '.env.example'), "# RELAY_PROTOCOL= is explained here`r`nRELAY_PROTOCOL=tcp`r`nRELAY_PORT=9000`r`n")
-
-            Initialize-PusherEnvFile -ScriptRoot $script:EnvTestRoot
-
-            $envPath = Join-Path $script:EnvTestRoot '.env'
-            (Read-PusherConfig -Path $envPath).RelayProtocol | Should -BeExactly 'confirmed'
-            @(Get-Content -LiteralPath $envPath | Where-Object { $_ -match '^RELAY_PROTOCOL=' }).Count | Should -Be 1
-            @(Get-Content -LiteralPath $envPath)[0] | Should -Match 'is explained here'
-        }
-
-        It 'an existing .env without RELAY_PROTOCOL stays on tcp, untouched, with a warning' {
-            $envPath = Join-Path $script:EnvTestRoot '.env'
-            [System.IO.File]::WriteAllText($envPath, "RELAY_HOST=203.0.113.9`n")
-            $script:capturedWarning = $null
-            Mock Write-Log { }
-            Mock Write-Log -ParameterFilter { $Level -eq 'Warning' } -MockWith { $script:capturedWarning = $Message }
-
-            Initialize-PusherEnvFile -ScriptRoot $script:EnvTestRoot
-
-            [System.IO.File]::ReadAllText($envPath) | Should -BeExactly "RELAY_HOST=203.0.113.9`n"
-            (Read-PusherConfig -Path $envPath).RelayProtocol | Should -BeExactly 'tcp'
-            $script:capturedWarning | Should -Match "stays on 'tcp'"
+            @(Get-Content -LiteralPath (Join-Path $script:EnvTestRoot '.env')) | Should -Be @('RELAY_HOST=127.0.0.1')
         }
 
         It 'skips the copy and never overwrites an existing operator .env' {

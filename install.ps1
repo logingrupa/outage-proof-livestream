@@ -2,7 +2,7 @@
 .SYNOPSIS
 Idempotent, elevation-aware installer for the Gapless SRT Pusher (SVC-01, SVC-02).
 
-Verifies prerequisites (elevation, PowerShell 7, ffmpeg with libsrt support, a usable
+Verifies prerequisites (elevation, PowerShell 7, a usable
 operator account), copies `.env.example` -> `.env` on first run only (never overwrites
 an operator-edited `.env`), and registers exactly ONE supervisor Scheduled Task,
 'GaplessSupervisor': supervisor.ps1 run as the operator account (the account that ran
@@ -25,8 +25,8 @@ be assumed to inherit the developer's own execution policy or PATH.
 Functions are defined at top level (not wrapped in a module) so
 tests/Install.Tests.ps1 can dot-source this file and Mock Get-Command /
 Get-ScheduledTask / Register-ScheduledTask / Unregister-ScheduledTask /
-Disable-ScheduledTask / Test-IsElevatedProcess / Get-OperatorAccountProblem /
-Get-FfmpegProtocolsOutput without ever registering a real Scheduled Task --
+Disable-ScheduledTask / Test-IsElevatedProcess / Get-OperatorAccountProblem
+without ever registering a real Scheduled Task --
 real registration needs elevation and a real Windows box, and the real
 reboot/Session-0 verification is deferred manual UAT (see 04-04-PLAN.md
 user_setup / verification). Invoke-Install (the main flow) only runs when
@@ -91,6 +91,13 @@ $script:ExitCodeLegacySupervisorStillRunning = 3
 # collide with or overwrite the supervisor's own GaplessSupervisor task.
 $script:TunnelTaskName = 'GaplessTcpRelayTunnel'
 $script:TunnelHelperRelativePath = 'tools/bin/tcp-relay-tunnel.ps1'
+# Tunnel script parameters the task may carry, each with the .env property that replaces it.
+$script:TunnelTaskParameters = [ordered]@{
+    VpsHost        = 'TunnelVpsHost'
+    VpsUser        = 'TunnelVpsUser'
+    IdentityFile   = 'TunnelSshIdentityFile'
+    InterfaceAlias = 'TunnelInterfaceAlias'
+}
 
 function Test-IsElevatedProcess {
     <#
@@ -108,24 +115,6 @@ function Test-IsElevatedProcess {
     $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $currentPrincipal = [Security.Principal.WindowsPrincipal]::new($currentIdentity)
     return $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-}
-
-function Get-FfmpegProtocolsOutput {
-    <#
-    .SYNOPSIS
-    Runs `<FfmpegPath> -protocols` and returns its combined stdout+stderr as a
-    single string. Extracted into its own function so Pester can Mock this
-    external-process call rather than depending on a real ffmpeg binary being
-    present wherever the test suite runs (CLAUDE.md's mandated
-    `ffmpeg -protocols | findstr srt` check, D-11).
-    #>
-    [CmdletBinding()]
-    [OutputType([string])]
-    param(
-        [Parameter(Mandatory)] [string] $FfmpegPath
-    )
-
-    return (& $FfmpegPath -protocols 2>&1 | Out-String)
 }
 
 function Get-OperatorAccountProblem {
@@ -167,7 +156,7 @@ function Get-OperatorAccountProblem {
 function Test-InstallPrerequisites {
     <#
     .SYNOPSIS
-    Checks elevation, PowerShell 7 (pwsh) presence, ffmpeg-with-SRT support, and
+    Checks elevation, PowerShell 7 (pwsh) presence, and
     that the operator account is usable (not SYSTEM, resolvable).
     Mirrors Test-PusherConfig's contract (lib/Config.psm1): returns a problems
     list -- empty means valid -- and NEVER throws or exits itself; the caller
@@ -191,16 +180,6 @@ function Test-InstallPrerequisites {
     $pwshCommand = Get-Command -Name 'pwsh.exe' -ErrorAction SilentlyContinue
     if (-not $pwshCommand) {
         $problems.Add('pwsh.exe (PowerShell 7) was not found on PATH -- install PowerShell 7 before running install.ps1 (the Scheduled Task action requires pwsh.exe, never powershell.exe)')
-    }
-
-    $ffmpegCommand = Get-Command -Name 'ffmpeg' -ErrorAction SilentlyContinue
-    if (-not $ffmpegCommand) {
-        $problems.Add('ffmpeg was not found on PATH -- install an ffmpeg build with libsrt support (e.g. gyan.dev "full" build) before running install.ps1')
-    } else {
-        $protocolsOutput = Get-FfmpegProtocolsOutput -FfmpegPath $ffmpegCommand.Source
-        if ($protocolsOutput -notmatch 'srt') {
-            $problems.Add("ffmpeg at '$($ffmpegCommand.Source)' does not report SRT protocol support (ffmpeg -protocols | findstr srt found nothing) -- install a libsrt-enabled ffmpeg build (CLAUDE.md-mandated check)")
-        }
     }
 
     $operatorAccountProblem = Get-OperatorAccountProblem -OperatorUserName $OperatorUserName
@@ -228,9 +207,6 @@ function Initialize-PusherEnvFile {
     never touched -- this must remain safe to call on every install.ps1 rerun
     (D-11 idempotency covers this too, not just the Scheduled Task).
 
-    Upgrade rule: the new .env says RELAY_PROTOCOL=confirmed. An existing .env without that
-    line keeps meaning 'tcp', the code default, because its relay server may not know the
-    newer protocol; the installer only says so.
     #>
     [CmdletBinding()]
     param(
@@ -242,9 +218,6 @@ function Initialize-PusherEnvFile {
 
     if (Test-Path -LiteralPath $envPath) {
         Write-Log -Level Debug -Message ".env already exists at '$envPath' -- leaving the operator's existing config untouched (never overwrite)"
-        if (-not (Read-DotEnvFile -Path $envPath).ContainsKey('RELAY_PROTOCOL')) {
-            Write-Log -Level Warning -Message "RELAY_PROTOCOL is not in .env, so this install stays on 'tcp'. Update the relay server first, then add RELAY_PROTOCOL=confirmed."
-        }
         return
     }
     if (-not (Test-Path -LiteralPath $envExamplePath)) {
@@ -252,9 +225,7 @@ function Initialize-PusherEnvFile {
         return
     }
 
-    $relayProtocolLine = 'RELAY_PROTOCOL=confirmed'
-    $otherLines = @(Get-Content -LiteralPath $envExamplePath -Encoding utf8 | Where-Object { $_ -notmatch '^\s*RELAY_PROTOCOL\s*=' })
-    [System.IO.File]::WriteAllLines($envPath, [string[]] ($otherLines + $relayProtocolLine))
+    Copy-Item -LiteralPath $envExamplePath -Destination $envPath
     Write-Log -Level Info -Message "First-run: copied .env.example to '$envPath' -- edit .env for this church's deployment before the service starts (CFG-01)"
 }
 
@@ -364,14 +335,15 @@ function New-RepositoryScriptTaskAction {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)] [string] $ScriptRoot,
-        [Parameter(Mandatory)] [string] $RelativeScriptPath
+        [Parameter(Mandatory)] [string] $RelativeScriptPath,
+        [string] $ScriptArguments = ''
     )
 
     $pwshPath = (Get-Command -Name 'pwsh.exe' -ErrorAction Stop).Source
     $scriptPath = Join-Path $ScriptRoot $RelativeScriptPath
 
     return New-ScheduledTaskAction -Execute $pwshPath `
-        -Argument "-ExecutionPolicy Bypass -NoProfile -File `"$scriptPath`"" `
+        -Argument "-ExecutionPolicy Bypass -NoProfile -File `"$scriptPath`" $ScriptArguments".TrimEnd() `
         -WorkingDirectory $ScriptRoot
 }
 
@@ -502,6 +474,70 @@ function Get-LegacyTaskRunDetailText {
     return "Last run: $lastRunText; Task Scheduler kill deadline: $killDeadlineText."
 }
 
+function Get-TunnelTaskArguments {
+    <#
+    .SYNOPSIS
+    The host, user, key file and adapter an already registered tunnel task carries, without
+    those that .env sets: .env is what the operator edits, so it wins. Empty for a new install.
+    #>
+    [CmdletBinding()]
+    [OutputType([hashtable])]
+    param(
+        [Parameter(Mandatory)] [AllowNull()] $ExistingTask,
+        [Parameter(Mandatory)] [string] $EnvFilePath
+    )
+
+    $taskArguments = @{}
+    if (-not $ExistingTask) { return $taskArguments }
+
+    $envConfig = Read-PusherConfig -Path $EnvFilePath
+    $argumentText = [string] @($ExistingTask.Actions)[0].Arguments
+    foreach ($parameterName in $script:TunnelTaskParameters.Keys) {
+        if ($envConfig.($script:TunnelTaskParameters[$parameterName])) { continue }
+        if ($argumentText -match "\s-$parameterName\s+(?:`"(?<value>[^`"]*)`"|(?<value>[^\s`"]+))") {
+            $taskArguments[$parameterName] = $Matches.value
+        }
+    }
+    return $taskArguments
+}
+
+function Format-TunnelTaskArguments {
+    <#
+    .SYNOPSIS
+    The command-line text for TaskArguments, in a fixed order; '' when there are none.
+    Read-TunnelSettings has refused double quotes in every one of these values.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [hashtable] $TaskArguments)
+
+    $parts = foreach ($parameterName in $script:TunnelTaskParameters.Keys) {
+        if ($TaskArguments[$parameterName]) { '-{0} "{1}"' -f $parameterName, $TaskArguments[$parameterName] }
+    }
+    return @($parts) -join ' '
+}
+
+function Find-TunnelInterfaceAlias {
+    <#
+    .SYNOPSIS
+    The network adapter through which Windows reaches the relay server now. The tunnel is then
+    tied to it, so the stream cannot move to another adapter when this one loses its link.
+    Throws when there is none: guessing could put the stream on a network that must stay free.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)] [string] $VpsHost)
+
+    try {
+        $address = [System.Net.Dns]::GetHostAddresses($VpsHost, [System.Net.Sockets.AddressFamily]::InterNetwork)[0].IPAddressToString
+        $route = Find-NetRoute -RemoteIPAddress $address -ErrorAction Stop | Select-Object -First 1
+    } catch {
+        throw "No network adapter reaches the relay server '$VpsHost' now ($($_.Exception.Message)). Connect it, or set TUNNEL_INTERFACE_ALIAS in .env."
+    }
+    if (-not $route.InterfaceAlias) { throw "No network adapter reaches the relay server '$VpsHost' now. Connect it, or set TUNNEL_INTERFACE_ALIAS in .env." }
+    return [string] $route.InterfaceAlias
+}
+
 function Register-TunnelScheduledTask {
     <#
     .SYNOPSIS
@@ -520,9 +556,10 @@ function Register-TunnelScheduledTask {
     adjacency edge, mirrors SVC-02): a re-run with an existing same-name task
     updates it in place, never a duplicate, never an error.
 
-    The task carries no arguments: the script reads the TUNNEL_* lines of .env itself, so a
-    changed line needs a restart of the task and no new registration. They are checked here
-    too, because a mistake is easier to see in this window than in the log of a boot task.
+    The script reads the TUNNEL_* lines of .env itself. The task carries only what .env does not
+    say: the host, user and key of an older registration, and the network adapter found now.
+    Everything is checked here too, because a mistake is easier to see in this window than in
+    the log of a boot task.
 
     RETURNS [bool]: $true when the task was registered, or when the tunnel helper script is
     absent (an expected skip on a deployment without the helper); $false when registration
@@ -542,26 +579,24 @@ function Register-TunnelScheduledTask {
         return $true
     }
 
+    $existingTask = Get-ScheduledTask -TaskName $script:TunnelTaskName -ErrorAction SilentlyContinue
     try {
-        $tunnelSettings = Read-TunnelSettings -EnvFilePath (Join-Path $ScriptRoot '.env')
+        $taskArguments = Get-TunnelTaskArguments -ExistingTask $existingTask -EnvFilePath (Join-Path $ScriptRoot '.env')
+        $tunnelSettings = Read-TunnelSettings -EnvFilePath (Join-Path $ScriptRoot '.env') -Overrides $taskArguments
+        if (-not $tunnelSettings.InterfaceAlias) {
+            $taskArguments.InterfaceAlias = Find-TunnelInterfaceAlias -VpsHost $tunnelSettings.VpsHost
+            Write-Log -Level Info -Message "The stream will only use the network adapter '$($taskArguments.InterfaceAlias)', the one that reaches the relay server now. To choose another one, set TUNNEL_INTERFACE_ALIAS in .env and run install.ps1 -RegisterTunnel again."
+        }
     } catch {
         Write-Log -Level Error -Message "Register-TunnelScheduledTask: $($_.Exception.Message)`nNothing was registered."
         return $false
-    }
-    # Without an adapter Windows picks the route, and the stream can end up on the wrong one.
-    if (-not $tunnelSettings.InterfaceAlias -and $tunnelSettings.RelayProtocol -eq 'confirmed') {
-        Write-Log -Level Error -Message 'TUNNEL_INTERFACE_ALIAS is blank -- RELAY_PROTOCOL=confirmed needs the name of the one network adapter the stream may use (see Get-NetAdapter). Set it in .env. Nothing was registered.'
-        return $false
-    }
-    if (-not $tunnelSettings.InterfaceAlias) {
-        Write-Log -Level Warning -Message 'TUNNEL_INTERFACE_ALIAS is blank -- Windows picks the network adapter for the stream.'
     }
     if (-not $tunnelSettings.IdentityFile) {
         Write-Log -Level Warning -Message 'TUNNEL_SSH_IDENTITY_FILE is blank -- the tunnel needs the password program (askpass) to log in.'
     }
 
-    $existingTask = Get-ScheduledTask -TaskName $script:TunnelTaskName -ErrorAction SilentlyContinue
-    $action = New-RepositoryScriptTaskAction -ScriptRoot $ScriptRoot -RelativeScriptPath $script:TunnelHelperRelativePath
+    $action = New-RepositoryScriptTaskAction -ScriptRoot $ScriptRoot -RelativeScriptPath $script:TunnelHelperRelativePath `
+        -ScriptArguments (Format-TunnelTaskArguments -TaskArguments $taskArguments)
     $triggers = New-AlwaysOnTaskTriggerSet -WatchdogTimeOfDay $script:TunnelWatchdogTimeOfDay
     $settings = New-AlwaysOnTaskSettingSet
 
@@ -672,7 +707,7 @@ function Add-PersistentNetRoute {
     .SYNOPSIS
     Thin wrapper around the classic `route.exe -p add` command, extracted into
     its own function purely so Pester can Mock this external-process call --
-    mirrors this file's own established Get-FfmpegProtocolsOutput pattern.
+    like Test-IsElevatedProcess.
 
     `New-NetRoute -PolicyStore PersistentStore` is deliberately NOT used here:
     live-run against the actual target church PC (14.5-06 Task 2) proved it

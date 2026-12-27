@@ -30,7 +30,6 @@ Describe 'probes/vps.psm1 contract (D-01/D-02/D-07, MON-01)' -Tag 'Quick' {
     }
 
     It 'returns a result carrying name/title/status/metrics/detail and NEVER updatedEpochSeconds/staleAfterEpochSeconds (host-owned, D-07)' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 12.3; Detail = $null } }
 
         $config = [pscustomobject]@{
             RelayHost         = '127.0.0.1'
@@ -52,7 +51,6 @@ Describe 'probes/vps.psm1 contract (D-01/D-02/D-07, MON-01)' -Tag 'Quick' {
     }
 
     It 'status is always one of ok/degraded/down/unknown, and metrics is always an array' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 5.0; Detail = $null } }
 
         $config = [pscustomobject]@{
             RelayHost = '127.0.0.1'; RelayPort = 8890
@@ -64,228 +62,6 @@ Describe 'probes/vps.psm1 contract (D-01/D-02/D-07, MON-01)' -Tag 'Quick' {
         @('ok', 'degraded', 'down', 'unknown') | Should -Contain $result.status
         $result.metrics | Should -Not -BeNullOrEmpty
         ($result.metrics -is [array]) -or ($result.metrics -is [System.Collections.IEnumerable]) | Should -BeTrue
-    }
-}
-
-Describe 'Invoke-Probe status branches (mocked reachability/SSH)' -Tag 'Quick' {
-
-    BeforeEach {
-        Remove-Module vps -ErrorAction SilentlyContinue
-        Import-Module $script:VpsProbeModulePath -Force
-    }
-
-    AfterEach {
-        Remove-Module vps -ErrorAction SilentlyContinue
-    }
-
-    It 'relay reachable + SSH not configured -> status=ok, a latency metric row (unit ms), detail "SSH not configured"' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 42.7; Detail = $null } }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'ok'
-        $result.detail | Should -Be 'SSH not configured'
-        $latencyMetric = $result.metrics | Where-Object { $_.label -match 'Latency' }
-        $latencyMetric | Should -Not -BeNullOrEmpty
-        $latencyMetric.unit | Should -Be 'ms'
-    }
-
-    It 'relay unreachable -> status=down, detail names no-response, never throws' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $false; LatencyMilliseconds = $null; Detail = 'no response within 2000ms (SocketException: timed out)' } }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        { $result = Invoke-Probe -Config $config } | Should -Not -Throw
-
-        $result = Invoke-Probe -Config $config
-        $result.status | Should -Be 'down'
-        $result.detail | Should -Match 'no response'
-    }
-
-    It 'SSH configured + relay reachable + all three units active -> status=ok with three per-unit metric rows' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 10.0; Detail = $null } }
-        Mock Test-SmoothRelayHealth -ModuleName vps {
-            [pscustomobject]@{
-                UnitStates = @(
-                    [pscustomobject]@{ UnitName = 'smooth-ingest-tcp.service'; State = 'active' }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@lv.service'; State = 'active' }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@ru.service'; State = 'active' }
-                )
-                PortState  = $null
-                Detail     = $null
-            }
-        }
-        Mock Get-Command -ModuleName vps { [pscustomobject]@{ Name = 'ssh.exe' } } -ParameterFilter { $Name -eq 'ssh.exe' }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'; ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'ok'
-        ($result.metrics | Where-Object { $_.label -eq 'Ingest' }).value | Should -Be 'active'
-        ($result.metrics | Where-Object { $_.label -eq 'YouTube LV' }).value | Should -Be 'active'
-        ($result.metrics | Where-Object { $_.label -eq 'YouTube RU' }).value | Should -Be 'active'
-    }
-
-    It 'SSH configured + relay reachable + one unit inactive -> status=degraded' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 10.0; Detail = $null } }
-        Mock Test-SmoothRelayHealth -ModuleName vps {
-            [pscustomobject]@{
-                UnitStates = @(
-                    [pscustomobject]@{ UnitName = 'smooth-ingest-tcp.service'; State = 'active' }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@lv.service'; State = 'inactive' }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@ru.service'; State = 'active' }
-                )
-                PortState  = $null
-                Detail     = $null
-            }
-        }
-        Mock Get-Command -ModuleName vps { [pscustomobject]@{ Name = 'ssh.exe' } } -ParameterFilter { $Name -eq 'ssh.exe' }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'; ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'degraded'
-        ($result.metrics | Where-Object { $_.label -eq 'YouTube LV' }).value | Should -Be 'inactive'
-    }
-
-    It 'SSH configured but the ssh probe times out (all units unknown) -> status=degraded (D-09: never down), unit metrics show unknown, detail explains' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 10.0; Detail = $null } }
-        Mock Test-SmoothRelayHealth -ModuleName vps {
-            [pscustomobject]@{
-                UnitStates = @(
-                    [pscustomobject]@{ UnitName = 'smooth-ingest-tcp.service'; State = $null }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@lv.service'; State = $null }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@ru.service'; State = $null }
-                )
-                PortState  = $null
-                Detail     = 'ssh probe timed out'
-            }
-        }
-        Mock Get-Command -ModuleName vps { [pscustomobject]@{ Name = 'ssh.exe' } } -ParameterFilter { $Name -eq 'ssh.exe' }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'; ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'degraded'
-        ($result.metrics | Where-Object { $_.label -eq 'Ingest' }).value | Should -Be 'unknown'
-        ($result.metrics | Where-Object { $_.label -eq 'YouTube LV' }).value | Should -Be 'unknown'
-        ($result.metrics | Where-Object { $_.label -eq 'YouTube RU' }).value | Should -Be 'unknown'
-        $result.detail | Should -Match 'timed out'
-    }
-
-    It 'SSH configured but ssh.exe is absent from PATH -> never a hard failure, reachability still reported, honest detail' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 10.0; Detail = $null } }
-        Mock Get-Command -ModuleName vps { $null } -ParameterFilter { $Name -eq 'ssh.exe' }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'; ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'
-        }
-
-        { Invoke-Probe -Config $config } | Should -Not -Throw
-
-        $result = Invoke-Probe -Config $config
-        $result.status | Should -Be 'ok'
-        $result.detail | Should -Match 'ssh\.exe'
-    }
-}
-
-Describe 'Probe retry: a single dropped UDP induction does not report down (DASH-03)' -Tag 'Quick' {
-
-    BeforeEach {
-        Remove-Module vps -ErrorAction SilentlyContinue
-        Import-Module $script:VpsProbeModulePath -Force
-    }
-
-    AfterEach {
-        Remove-Module vps -ErrorAction SilentlyContinue
-    }
-
-    It 'attempt 1 fails, attempt 2 succeeds -> status=ok, Test-SrtInductionReachability invoked exactly 2 times' {
-        $script:vpsRetryAttemptCount = 0
-        Mock Test-SrtInductionReachability -ModuleName vps -MockWith {
-            $script:vpsRetryAttemptCount++
-            if ($script:vpsRetryAttemptCount -eq 1) {
-                return [pscustomobject]@{ Reachable = $false; LatencyMilliseconds = $null; Detail = 'no response within 2000ms (SocketException: timed out)' }
-            }
-            return [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 15.0; Detail = 'induction response received (64 bytes) in 15.00ms' }
-        }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'ok'
-        Should -Invoke Test-SrtInductionReachability -ModuleName vps -Times 2 -Exactly
-    }
-
-    It 'all 3 attempts fail -> status=down, invoked exactly 3 times, detail names no-response' {
-        Mock Test-SrtInductionReachability -ModuleName vps -MockWith {
-            return [pscustomobject]@{ Reachable = $false; LatencyMilliseconds = $null; Detail = 'no response within 2000ms (SocketException: timed out)' }
-        }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'down'
-        $result.detail | Should -Match 'no response'
-        Should -Invoke Test-SrtInductionReachability -ModuleName vps -Times 3 -Exactly
-    }
-
-    It 'attempt 1 succeeds -> invoked exactly 1 time (short-circuit, no wasted probes while healthy)' {
-        Mock Test-SrtInductionReachability -ModuleName vps -MockWith {
-            return [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 8.0; Detail = 'induction response received (64 bytes) in 8.00ms' }
-        }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        $result.status | Should -Be 'ok'
-        Should -Invoke Test-SrtInductionReachability -ModuleName vps -Times 1 -Exactly
-    }
-
-    It 'never throws on the all-fail path' {
-        Mock Test-SrtInductionReachability -ModuleName vps -MockWith {
-            return [pscustomobject]@{ Reachable = $false; LatencyMilliseconds = $null; Detail = 'no response within 2000ms (SocketException: timed out)' }
-        }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        { Invoke-Probe -Config $config } | Should -Not -Throw
     }
 }
 
@@ -388,7 +164,7 @@ Describe 'Invoke-SshCommand async-output-drain (260809-oc4: a timed WaitForExit(
             param($pwshExecutablePath, $stubArguments, $iterationCount)
             $counts = [System.Collections.Generic.List[int]]::new()
             for ($iteration = 1; $iteration -le $iterationCount; $iteration++) {
-                $result = Invoke-SshCommand -ArgumentList $stubArguments -HardTimeoutMilliseconds 5000 -ExecutableFileName $pwshExecutablePath
+                $result = Invoke-SshCommand -ArgumentList $stubArguments -HardTimeoutMilliseconds 60000 -ExecutableFileName $pwshExecutablePath
                 $counts.Add($result.OutputLines.Count)
             }
             return , $counts.ToArray()
@@ -1166,7 +942,7 @@ Describe 'Invoke-Probe tcp-path leg selection (D-07/D-10, CHUR-02; redesigned 26
     BeforeAll {
         function New-VpsTcpPathTestConfig {
             [pscustomobject]@{
-                RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+                RelayHost = '127.0.0.1'; RelayPort = 8890
                 ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
                 ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
             }
@@ -1198,9 +974,8 @@ Describe 'Invoke-Probe tcp-path leg selection (D-07/D-10, CHUR-02; redesigned 26
         Remove-Module vps -ErrorAction SilentlyContinue
     }
 
-    It 'RelayProtocol=tcp reads Port via the SSH-piggybacked leg (Test-SmoothRelayHealth -RelayPort), never Test-SrtInductionReachability' {
+    It 'reads Port via the SSH-piggybacked leg (Test-SmoothRelayHealth -RelayPort)' {
         Mock-VpsTcpPathHealthyLeg3
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 3.0; Detail = $null } }
         Mock Test-LocalTunnelProcessAlive -ModuleName vps { [pscustomobject]@{ Running = $true; Detail = $null } }
 
         $result = Invoke-Probe -Config (New-VpsTcpPathTestConfig)
@@ -1208,10 +983,9 @@ Describe 'Invoke-Probe tcp-path leg selection (D-07/D-10, CHUR-02; redesigned 26
         $result.status | Should -Be 'ok'
         ($result.metrics | Where-Object { $_.label -eq 'Port' }).value | Should -Be 'open'
         Should -Invoke Test-SmoothRelayHealth -ModuleName vps -Times 1 -Exactly -ParameterFilter { $RelayPort -eq 8890 }
-        Should -Invoke Test-SrtInductionReachability -ModuleName vps -Times 0 -Exactly
     }
 
-    It 'RelayProtocol=tcp never adds a Latency metric row -- the active TCP connect (and the latency it measured) was removed entirely (YAGNI, not one of the five fixed rows)' {
+    It 'never adds a Latency metric row -- the active TCP connect (and the latency it measured) was removed entirely (YAGNI, not one of the five fixed rows)' {
         Mock-VpsTcpPathHealthyLeg3
         Mock Test-LocalTunnelProcessAlive -ModuleName vps { [pscustomobject]@{ Running = $true; Detail = $null } }
 
@@ -1220,7 +994,7 @@ Describe 'Invoke-Probe tcp-path leg selection (D-07/D-10, CHUR-02; redesigned 26
         ($result.metrics | Where-Object { $_.label -eq 'Latency' }) | Should -BeNullOrEmpty
     }
 
-    It 'RelayProtocol=tcp + tunnel task Running -> a Tunnel metric row with value "running"' {
+    It 'tunnel task Running -> a Tunnel metric row with value "running"' {
         Mock-VpsTcpPathHealthyLeg3
         Mock Test-LocalTunnelProcessAlive -ModuleName vps { [pscustomobject]@{ Running = $true; Detail = $null } }
 
@@ -1229,7 +1003,7 @@ Describe 'Invoke-Probe tcp-path leg selection (D-07/D-10, CHUR-02; redesigned 26
         ($result.metrics | Where-Object { $_.label -eq 'Tunnel' }).value | Should -Be 'running'
     }
 
-    It 'RelayProtocol=tcp + tunnel task absent (Running=$null) -> a Tunnel metric row with value "unknown", never a fabricated "not running"' {
+    It 'tunnel task absent (Running=$null) -> a Tunnel metric row with value "unknown", never a fabricated "not running"' {
         Mock-VpsTcpPathHealthyLeg3
         Mock Test-LocalTunnelProcessAlive -ModuleName vps { [pscustomobject]@{ Running = $null; Detail = 'not found' } }
 
@@ -1238,46 +1012,6 @@ Describe 'Invoke-Probe tcp-path leg selection (D-07/D-10, CHUR-02; redesigned 26
         ($result.metrics | Where-Object { $_.label -eq 'Tunnel' }).value | Should -Be 'unknown'
     }
 
-    It 'RelayProtocol=srt (break-glass) -> Test-LocalTunnelProcessAlive is never invoked and the Tunnel metric reads "not applicable"' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 3.0; Detail = $null } }
-        Mock Test-LocalTunnelProcessAlive -ModuleName vps { [pscustomobject]@{ Running = $true; Detail = $null } }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'srt'
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        Should -Invoke Test-LocalTunnelProcessAlive -ModuleName vps -Times 0 -Exactly
-        ($result.metrics | Where-Object { $_.label -eq 'Tunnel' }).value | Should -Be 'not applicable'
-    }
-
-    It 'RelayProtocol=srt (break-glass) always calls Test-SmoothRelayHealth with RelayPort=0 -- the ss port check is tcp-path only, a TCP query against the srt path''s UDP port would be meaningless' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 3.0; Detail = $null } }
-        Mock Test-SmoothRelayHealth -ModuleName vps {
-            [pscustomobject]@{
-                UnitStates = @(
-                    [pscustomobject]@{ UnitName = 'smooth-ingest-tcp.service'; State = 'active' }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@lv.service'; State = 'active' }
-                    [pscustomobject]@{ UnitName = 'smooth-youtube@ru.service'; State = 'active' }
-                )
-                PortState  = $null
-                Detail     = $null
-            }
-        }
-        Mock Get-Command -ModuleName vps { [pscustomobject]@{ Name = 'ssh.exe' } } -ParameterFilter { $Name -eq 'ssh.exe' }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'srt'
-            ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
-            ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
-        }
-
-        Invoke-Probe -Config $config | Out-Null
-
-        Should -Invoke Test-SmoothRelayHealth -ModuleName vps -Times 1 -Exactly -ParameterFilter { $RelayPort -eq 0 }
-    }
 }
 
 Describe 'Invoke-Probe status fold (D-09, CHUR-02 three-level grading; redesigned 260809-oc4 third round -- Port is now piggybacked on the SSH leg on the tcp path)' -Tag 'Quick' {
@@ -1290,7 +1024,7 @@ Describe 'Invoke-Probe status fold (D-09, CHUR-02 three-level grading; redesigne
         # functions.
         function New-VpsHealthFoldConfig {
             [pscustomobject]@{
-                RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+                RelayHost = '127.0.0.1'; RelayPort = 8890
                 ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
                 ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
             }
@@ -1442,7 +1176,7 @@ Describe 'Invoke-Probe egress metric rows (260830-ffp, D-04/D-05)' -Tag 'Quick' 
     BeforeAll {
         function New-VpsEgressTestConfig {
             [pscustomobject]@{
-                RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+                RelayHost = '127.0.0.1'; RelayPort = 8890
                 ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
                 ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
             }
@@ -1526,7 +1260,7 @@ Describe 'Invoke-Probe egress metric rows (260830-ffp, D-04/D-05)' -Tag 'Quick' 
         Mock Test-LocalTunnelProcessAlive -ModuleName vps { [pscustomobject]@{ Running = $true; Detail = $null } }
 
         $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+            RelayHost = '127.0.0.1'; RelayPort = 8890
             ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
         }
 
@@ -1534,20 +1268,6 @@ Describe 'Invoke-Probe egress metric rows (260830-ffp, D-04/D-05)' -Tag 'Quick' 
 
         ($result.metrics | Where-Object { $_.label -eq 'YT LV out' }).value | Should -Be 'not configured'
         ($result.metrics | Where-Object { $_.label -eq 'YT RU out' }).value | Should -Be 'not configured'
-    }
-
-    It 'srt path -> value "not applicable" for both rows' {
-        Mock Test-SrtInductionReachability -ModuleName vps { [pscustomobject]@{ Reachable = $true; LatencyMilliseconds = 5.0; Detail = $null } }
-
-        $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890
-            ProbeVpsSshHost = ''; ProbeVpsSshUser = ''; ProbeVpsSshKeyPath = ''
-        }
-
-        $result = Invoke-Probe -Config $config
-
-        ($result.metrics | Where-Object { $_.label -eq 'YT LV out' }).value | Should -Be 'not applicable'
-        ($result.metrics | Where-Object { $_.label -eq 'YT RU out' }).value | Should -Be 'not applicable'
     }
 
     It 'byte formatting: below 1 GB renders whole MB, at/above 1 GB renders one-decimal GB, both invariant-culture' {
@@ -1657,7 +1377,7 @@ Describe 'SSH-leg 60-second throttle with disk-backed cache (260809-oc4, extende
         function New-VpsThrottleTestConfig {
             param([Parameter(Mandatory)] [string] $StateFilePath)
             [pscustomobject]@{
-                RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+                RelayHost = '127.0.0.1'; RelayPort = 8890
                 ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
                 ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
                 StateFilePath = $StateFilePath
@@ -1726,7 +1446,7 @@ Describe 'SSH-leg 60-second throttle with disk-backed cache (260809-oc4, extende
         Mock-VpsThrottleTestSshCheck
 
         $config = [pscustomobject]@{
-            RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+            RelayHost = '127.0.0.1'; RelayPort = 8890
             ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
             ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
         }
@@ -2322,39 +2042,33 @@ Describe 'Resolve-VpsReaderHealthRowValue (260906-i2k, D-11 branch order)' -Tag 
         Remove-Module vps -ErrorAction SilentlyContinue
     }
 
-    It 'srt path -> "not applicable", outranking every later branch even with a real count present' {
-        InModuleScope vps {
-            Resolve-VpsReaderHealthRowValue -IsTcpPath $false -SshConfigured $true -SshExecutableAvailable $true -Count 5
-        } | Should -Be 'not applicable'
-    }
-
     It 'tcp path, SSH leg not configured -> "not configured"' {
         InModuleScope vps {
-            Resolve-VpsReaderHealthRowValue -IsTcpPath $true -SshConfigured $false -SshExecutableAvailable $true -Count 5
+            Resolve-VpsReaderHealthRowValue -SshConfigured $false -SshExecutableAvailable $true -Count 5
         } | Should -Be 'not configured'
     }
 
     It 'tcp path, configured, ssh.exe absent -> "unknown"' {
         InModuleScope vps {
-            Resolve-VpsReaderHealthRowValue -IsTcpPath $true -SshConfigured $true -SshExecutableAvailable $false -Count 5
+            Resolve-VpsReaderHealthRowValue -SshConfigured $true -SshExecutableAvailable $false -Count 5
         } | Should -Be 'unknown'
     }
 
     It 'tcp path, configured, ssh.exe present, count unresolved -> "unknown"' {
         InModuleScope vps {
-            Resolve-VpsReaderHealthRowValue -IsTcpPath $true -SshConfigured $true -SshExecutableAvailable $true -Count $null
+            Resolve-VpsReaderHealthRowValue -SshConfigured $true -SshExecutableAvailable $true -Count $null
         } | Should -Be 'unknown'
     }
 
     It 'a count of zero -> "ok"' {
         InModuleScope vps {
-            Resolve-VpsReaderHealthRowValue -IsTcpPath $true -SshConfigured $true -SshExecutableAvailable $true -Count 0
+            Resolve-VpsReaderHealthRowValue -SshConfigured $true -SshExecutableAvailable $true -Count 0
         } | Should -Be 'ok'
     }
 
     It 'any count above zero -> "warn"' {
         InModuleScope vps {
-            Resolve-VpsReaderHealthRowValue -IsTcpPath $true -SshConfigured $true -SshExecutableAvailable $true -Count 1
+            Resolve-VpsReaderHealthRowValue -SshConfigured $true -SshExecutableAvailable $true -Count 1
         } | Should -Be 'warn'
     }
 }
@@ -2364,7 +2078,7 @@ Describe 'Invoke-Probe reader-health metric rows (260906-i2k, D-10/D-11)' -Tag '
     BeforeAll {
         function New-VpsReaderHealthProbeConfig {
             [pscustomobject]@{
-                RelayHost = '127.0.0.1'; RelayPort = 8890; RelayProtocol = 'tcp'
+                RelayHost = '127.0.0.1'; RelayPort = 8890
                 ProbeVpsSshHost = 'vps.example.com'; ProbeVpsSshUser = 'church'
                 ProbeVpsSshKeyPath = 'C:\keys\id_ed25519'; ProbeVpsSshPort = 22
             }

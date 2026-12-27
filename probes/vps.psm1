@@ -10,13 +10,7 @@
 # combined by Invoke-Probe -- none of them ever mutates the VPS, the OMR router, or the
 # tunnel (read-only observation only, per this plan's own threat register):
 #
-# 1. Reachability/Port leg -- branches on Config.RelayProtocol (D-07/D-10):
-#    'srt' is the BREAK-GLASS branch, unchanged since 06-01: Test-SrtInductionReachability-
-#    WithRetry sends ONLY the SRT handshake INDUCTION request over a raw UdpClient, NEVER
-#    the Conclusion phase, so it cannot establish or interfere with the pusher's own live
-#    SRT connection (A2) -- this is a stateless UDP probe that never touches ffmpeg's TCP
-#    listener, so it carries none of the risk described below.
-#    'tcp' (production since the 2026-07-26 cutover) is now ENTIRELY PASSIVE (260809-oc4,
+# 1. Port leg -- ENTIRELY PASSIVE (260809-oc4,
 #    third-round live finding): there is no active TCP connect anywhere in this module
 #    against the relay port. A prior design (Test-TcpRelayPortReachable, deleted) opened a
 #    real TcpClient connection through the ssh -L forward to the VPS's ffmpeg
@@ -30,9 +24,9 @@
 #    is now read PASSIVELY, piggybacked onto the SAME single SSH round trip as the unit-
 #    health leg below (`ss` against the VPS's own loopback socket table), never a network
 #    connection this process initiates against the relay port.
-# 2. Tunnel leg (tcp path only) -- Test-LocalTunnelProcessAlive, a purely LOCAL
+# 2. Tunnel leg -- Test-LocalTunnelProcessAlive, a purely LOCAL
 #    (church-PC-side) check with no SSH round trip: is the GaplessTcpRelayTunnel Scheduled
-#    Task actually Running. Not applicable on the srt path (no ssh -L forward exists there).
+#    Task actually Running.
 # 3. The OPTIONAL SSH unit-health-and-port leg (15-02/D-07/D-09, extended 260809-oc4) runs
 #    ssh.exe as a plain external process (never PowerShell SSH Remoting -- see
 #    06-RESEARCH.md) via -ArgumentList as an ARRAY, never a concatenated string -- the ASVS
@@ -86,19 +80,8 @@ Import-Module (Join-Path $PSScriptRoot '../lib/SshCommand.psm1')
 
 $script:ProbeName = 'vps-relay'
 $script:ProbeTitle = 'VPS Relay'
-$script:DefaultReachabilityTimeoutMilliseconds = 2000
-# DASH-03: a single dropped UDP induction packet under a saturated bond must never
-# misreport the relay as down (confirmed live, 2026-07-18 shakeout, brief #3) -- see
-# Test-SrtInductionReachabilityWithRetry's own header for the retry contract this
-# attempt budget bounds.
-$script:DefaultReachabilityAttemptCount = 3
 $script:DefaultSshConnectTimeoutSeconds = 5
 $script:DefaultSshHardTimeoutMilliseconds = 8000
-# 16-byte control header + 48-byte handshake CIF, per 06-01-SUMMARY.md's CONFIRMED
-# byte layout (spike/Confirm-SrtInductionProbe.ps1, run 3x consecutively, PASS every
-# time against a real ffmpeg/libsrt listener). Copied verbatim -- see that file's
-# New-SrtInductionPacketBytes for the byte-by-byte commentary this mirrors.
-$script:MinimumHandshakeResponseBytes = 48
 # D-07 (superseded 2026-08-09, quick task 260809-oc4): the three production smooth-relay
 # units, hardcoded literals never assembled from any .env value (T-15-02-01/ASVS V5) -- a
 # malformed or hostile .env host/user/keypath/port cannot reach these names. One SSH round
@@ -178,192 +161,6 @@ $script:VpsEgressStalledThresholdMilliseconds = 10000
 # Must stay in step with $READER_HEALTH_FILE's default in
 # tools/smooth-relay/smooth-watchdog-ingest.sh.
 $script:VpsReaderHealthRemotePath = '/run/smooth-watchdog/reader-health'
-
-function New-SrtInductionPacketBytes {
-    <#
-    .SYNOPSIS
-    Builds the 64-byte SRT handshake INDUCTION request packet, byte-for-byte identical
-    to spike/Confirm-SrtInductionProbe.ps1's New-SrtInductionPacketBytes (06-01's
-    CONFIRMED, empirically-proven-safe layout). Never builds a Conclusion packet (A2).
-
-    .OUTPUTS
-    byte[] -- the 64-byte induction request payload.
-    #>
-    [CmdletBinding()]
-    [OutputType([byte[]])]
-    param(
-        [uint32] $OwnSocketId = 0x1234ABCD,
-        [uint32] $InitialPacketSequenceNumber = 0
-    )
-
-    $packet = New-Object byte[] 64
-
-    function Set-UInt32BigEndian {
-        param([byte[]] $Buffer, [int] $Offset, [uint32] $Value)
-        $Buffer[$Offset]     = [byte](($Value -shr 24) -band 0xFF)
-        $Buffer[$Offset + 1] = [byte](($Value -shr 16) -band 0xFF)
-        $Buffer[$Offset + 2] = [byte](($Value -shr 8)  -band 0xFF)
-        $Buffer[$Offset + 3] = [byte]($Value -band 0xFF)
-    }
-
-    # bytes 0-3: top bit=1 (control packet) | control type 0x0000 (handshake) | reserved=0.
-    # Set directly rather than via Set-UInt32BigEndian -Value 0x80000000 -- PowerShell
-    # parses that hex literal as a negative Int32 first, which fails UInt32 parameter
-    # binding (06-01's Deviation 1, reproduced here deliberately).
-    $packet[0] = 0x80
-    $packet[1] = 0x00
-    $packet[2] = 0x00
-    $packet[3] = 0x00
-    # bytes 4-7: type-specific info (unused for handshake) = 0
-    # bytes 8-11: timestamp (32-bit, microseconds since socket start) = 0, acceptable for an induction probe
-    # bytes 12-15: destination SRT socket id = 0 (first induction request)
-
-    Set-UInt32BigEndian -Buffer $packet -Offset 16 -Value 4     # HS Version = 4 (legacy/induction)
-    Set-UInt32BigEndian -Buffer $packet -Offset 20 -Value 0     # bytes 20-21 Encryption Field=0, 22-23 Extension Field=0
-    Set-UInt32BigEndian -Buffer $packet -Offset 24 -Value $InitialPacketSequenceNumber
-    Set-UInt32BigEndian -Buffer $packet -Offset 28 -Value 1500  # Maximum Transmission Unit size
-    Set-UInt32BigEndian -Buffer $packet -Offset 32 -Value 8192  # Maximum Flow Window Size
-    Set-UInt32BigEndian -Buffer $packet -Offset 36 -Value 1     # Handshake Type = 1 (INDUCTION)
-    Set-UInt32BigEndian -Buffer $packet -Offset 40 -Value $OwnSocketId
-    Set-UInt32BigEndian -Buffer $packet -Offset 44 -Value 0     # SYN Cookie = 0 on the initial induction request
-    # bytes 48-63: Peer IP Address (128 bits) -- left zero-filled; never claims a real
-    # routable peer address, matching the "never send Conclusion" minimalism (A2).
-
-    return , $packet
-}
-
-function Test-LooksLikeSrtHandshakeResponse {
-    <#
-    .SYNOPSIS
-    Best-effort sanity check that a UDP reply looks like a plausible SRT/UDT
-    control-packet handshake response: minimum length and the control-packet top bit.
-    Mirrors spike/Confirm-SrtInductionProbe.ps1's identical helper verbatim.
-    #>
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param([byte[]] $Bytes)
-
-    if ($null -eq $Bytes -or $Bytes.Length -lt $script:MinimumHandshakeResponseBytes) {
-        return $false
-    }
-    return (($Bytes[0] -band 0x80) -eq 0x80)
-}
-
-function Test-SrtInductionReachability {
-    <#
-    .SYNOPSIS
-    Sends ONLY the SRT handshake INDUCTION request via a raw UdpClient and waits for a
-    reply -- NEVER the Conclusion phase (A2), so this exchange cannot establish or
-    interfere with the pusher's own live SRT connection to the same relay (06-01's
-    spike proved this empirically: a concurrent real push completed byte-identical
-    while this probe ran against the same listener port). A SocketException (timeout,
-    or the WSAECONNRESET-on-UDP ICMP-port-unreachable quirk on some Windows stacks)
-    always yields a FAIL verdict, never an unhandled exception (Pitfall 1: ReceiveTimeout
-    is always set before Receive() -- a UdpClient blocks forever otherwise).
-
-    .OUTPUTS
-    PSCustomObject: Reachable (bool), LatencyMilliseconds (double or $null),
-    Detail (string).
-    #>
-    [CmdletBinding()]
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory)] [string] $RelayHost,
-        [Parameter(Mandatory)] [int] $RelayPort,
-        [int] $TimeoutMilliseconds = $script:DefaultReachabilityTimeoutMilliseconds
-    )
-
-    $result = [ordered]@{
-        Reachable           = $false
-        LatencyMilliseconds = $null
-        Detail              = $null
-    }
-
-    $udpClient = [System.Net.Sockets.UdpClient]::new()
-    try {
-        $udpClient.Client.ReceiveTimeout = $TimeoutMilliseconds
-        $udpClient.Connect($RelayHost, $RelayPort)
-
-        $inductionPacket = New-SrtInductionPacketBytes
-        $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-        [void] $udpClient.Send($inductionPacket, $inductionPacket.Length)
-
-        $remoteEndpoint = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
-        $responseBytes = $udpClient.Receive([ref] $remoteEndpoint)   # throws SocketException on timeout
-        $stopwatch.Stop()
-
-        if (-not (Test-LooksLikeSrtHandshakeResponse -Bytes $responseBytes)) {
-            $result.Detail = "unexpected reply ($($responseBytes.Length) bytes) -- does not look like an SRT handshake response"
-            return [pscustomobject] $result
-        }
-
-        $result.Reachable = $true
-        $result.LatencyMilliseconds = $stopwatch.Elapsed.TotalMilliseconds
-        $result.Detail = "induction response received ($($responseBytes.Length) bytes) in $([math]::Round($stopwatch.Elapsed.TotalMilliseconds, 2))ms"
-    } catch [System.Net.Sockets.SocketException] {
-        $result.Detail = "no response within ${TimeoutMilliseconds}ms (SocketException: $($_.Exception.Message))"
-    } catch {
-        # Any other unexpected failure (e.g. a malformed RelayHost) still yields a FAIL
-        # verdict, never an unhandled exception out of a probe module (MON-05's
-        # isolation still applies, but a probe should never need the outer runspace
-        # timeout to survive its own I/O errors).
-        $result.Detail = "reachability probe failed: $($_.Exception.Message)"
-    } finally {
-        $udpClient.Close()
-    }
-
-    return [pscustomobject] $result
-}
-
-function Test-SrtInductionReachabilityWithRetry {
-    <#
-    .SYNOPSIS
-    Private (never exported): protects against a single dropped UDP induction packet
-    misreporting the relay as down under a saturated bond (brief #3, DASH-03 --
-    confirmed live during the 2026-07-18 shakeout). Retries the existing single-shot
-    Test-SrtInductionReachability sequentially, up to a small bounded attempt budget
-    (default 3, $script:DefaultReachabilityAttemptCount), returning Reachable=$true
-    IMMEDIATELY on the first attempt that succeeds -- a healthy relay never wastes a
-    second or third probe (short-circuit). Only when EVERY attempt in the budget fails
-    is Reachable=$false returned, carrying the LAST failing attempt's own Detail (the
-    most recent evidence, not the first).
-
-    On success, this returns THAT succeeding attempt's own LatencyMilliseconds
-    verbatim -- never averaged across attempts -- consistent with the existing
-    single-shot probe's semantics (a retry changes WHETHER the relay is reported
-    reachable, never HOW the reported latency is computed).
-
-    Purely sequential, with NO sleep between attempts: a dropped UDP packet is an
-    already-timed-out event by the time Test-SrtInductionReachability's own
-    TimeoutMilliseconds returns -- inserting a fixed inter-attempt delay would only
-    inflate the down-detection latency this fix exists to protect, for zero benefit
-    (there is nothing to wait for between attempts). Bounded worst case: this adds at
-    most (AttemptCount - 1) x TimeoutMilliseconds versus the old single-shot probe on a
-    genuinely down relay (default 3 attempts x 2000ms timeout = up to 4000ms added),
-    all sequential, never overlapping.
-
-    .OUTPUTS
-    PSCustomObject: Reachable (bool), LatencyMilliseconds (double or $null), Detail (string).
-    #>
-    [CmdletBinding()]
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory)] [string] $RelayHost,
-        [Parameter(Mandatory)] [int] $RelayPort,
-        [int] $TimeoutMilliseconds = $script:DefaultReachabilityTimeoutMilliseconds,
-        [int] $AttemptCount = $script:DefaultReachabilityAttemptCount
-    )
-
-    $lastResult = $null
-    for ($attemptNumber = 1; $attemptNumber -le $AttemptCount; $attemptNumber++) {
-        $lastResult = Test-SrtInductionReachability -RelayHost $RelayHost -RelayPort $RelayPort -TimeoutMilliseconds $TimeoutMilliseconds
-        if ($lastResult.Reachable) {
-            return $lastResult
-        }
-    }
-
-    return $lastResult
-}
 
 function Test-VpsSshLegConfigured {
     <#
@@ -1314,7 +1111,7 @@ function Resolve-VpsEgressRowValue {
     .SYNOPSIS
     Private (never exported), 260830-ffp/D-04: pure resolver for one egress channel's
     metric row VALUE, in this exact order (never reordered -- each earlier branch
-    outranks every later one): srt path -> 'not applicable'; SSH leg not configured ->
+    outranks every later one): SSH leg not configured ->
     'not configured'; ssh.exe absent, egress unresolved, or no observation for this
     channel -> 'unknown'; no established socket for the channel -> 'no connection';
     lastsnd absent -> 'unknown'; lastsnd below $script:VpsEgressStalledThresholdMilliseconds
@@ -1327,15 +1124,11 @@ function Resolve-VpsEgressRowValue {
     [CmdletBinding()]
     [OutputType([string])]
     param(
-        [Parameter(Mandatory)] [bool] $IsTcpPath,
         [Parameter(Mandatory)] [bool] $SshConfigured,
         [Parameter(Mandatory)] [bool] $SshExecutableAvailable,
         [AllowNull()] $EgressState
     )
 
-    if (-not $IsTcpPath) {
-        return 'not applicable'
-    }
     if (-not $SshConfigured) {
         return 'not configured'
     }
@@ -1359,7 +1152,7 @@ function Resolve-VpsReaderHealthRowValue {
     .SYNOPSIS
     Private (never exported), 260906-i2k/D-11: pure resolver for ONE reader-health row's
     VALUE, in this exact order (never reordered -- each earlier branch outranks every
-    later one): srt path -> 'not applicable'; SSH leg not configured -> 'not configured';
+    later one): SSH leg not configured -> 'not configured';
     ssh.exe absent or the reader-health state unresolved -> 'unknown'; count of zero ->
     'ok'; any count above zero -> 'warn'. Takes plain values only (never the Config
     object, never the whole state), so it stays directly unit-testable -- same shape and
@@ -1376,15 +1169,11 @@ function Resolve-VpsReaderHealthRowValue {
     [CmdletBinding()]
     [OutputType([string])]
     param(
-        [Parameter(Mandatory)] [bool] $IsTcpPath,
         [Parameter(Mandatory)] [bool] $SshConfigured,
         [Parameter(Mandatory)] [bool] $SshExecutableAvailable,
         [AllowNull()] $Count
     )
 
-    if (-not $IsTcpPath) {
-        return 'not applicable'
-    }
     if (-not $SshConfigured) {
         return 'not configured'
     }
@@ -1462,16 +1251,12 @@ function Invoke-Probe {
     function calls already returns a normalized result rather than propagating an
     exception, and every branch below returns via New-VpsProbeResult.
 
-    PORT LEG IS PATH-DEPENDENT (260809-oc4, third round -- see the module header for the
-    live incident that forced this): on the srt break-glass path, Port is still driven by
-    Test-SrtInductionReachabilityWithRetry, unchanged. On the tcp path, there is NO active
-    network leg at all anymore -- Port is read PASSIVELY from the SAME SSH round trip as
-    the unit-health leg (Test-SmoothRelayHealth's `ss`-derived PortState), so it is only
-    ever populated when the SSH leg actually ran (sshExecutableAvailable).
+    Port is read PASSIVELY from the SAME SSH round trip as the unit-health leg
+    (Test-SmoothRelayHealth's `ss`-derived PortState), so it is only ever populated when the
+    SSH leg actually ran (sshExecutableAvailable).
 
     D-09 PRECEDENCE (why this fold is shaped as it is): Port is the leg that observes the
-    actual data path -- the SRT induction handshake on the srt path, or the VPS's own
-    kernel socket table (via `ss`, over SSH) on the tcp path. Because of that, no other
+    actual data path -- the VPS's own kernel socket table (via `ss`, over SSH). Because of that, no other
     SSH-derived signal (a dead YouTube reader unit, a failing/unknown SSH check, a
     not-running tunnel) can EVER downgrade the probe below 'degraded' once Port proves
     healthy -- checked FIRST. Only a definitively broken Port ('closed'/unreachable), or a
@@ -1482,7 +1267,7 @@ function Invoke-Probe {
     paths the unit-health signals already use.
 
     The fold, in order (guard clauses, no nested if/else):
-      1. Port leg proves the path broken (srt: induction unreachable; tcp: the `ss`
+      1. Port leg proves the path broken (the `ss`
          section resolved and found neither LISTEN nor ESTABLISHED)        -> 'down'
       2. Ingest unit definitively not active (a real, non-null state
          that isn't 'active')                                             -> 'down'
@@ -1496,9 +1281,7 @@ function Invoke-Probe {
       4. Otherwise                                                        -> 'ok'
 
     METRIC CONTRACT: the fixed five-row array (Ingest, YouTube LV, YouTube RU, Tunnel,
-    Port -- plus a Latency row on the srt path only, appended when a latency value was
-    actually measured; the tcp path no longer measures a connect latency at all, since
-    there is no more active connect -- YAGNI, this was never one of the five fixed rows)
+    Port)
     is built UNCONDITIONALLY, from whatever each leg returned, BEFORE the status decision
     above runs. Every return path -- including the 'down' path -- carries all five rows,
     so the dashboard never has to hide a check row depending on status. 260830-ffp appends
@@ -1520,38 +1303,16 @@ function Invoke-Probe {
         [Parameter(Mandatory)] $Config
     )
 
-    # --- Leg 1 (srt break-glass path only): SRT induction reachability -- unchanged by
-    # 260809-oc4's redesign, since UDP induction never touches ffmpeg's TCP listener and
-    # carries none of the single-accept restart-storm risk that forced the tcp-path
-    # redesign. Property-existence guard (mirrors lib/Config.psm1's Test-PusherConfig
-    # convention): a Config object that omits RelayProtocol entirely (e.g. a partial
-    # fixture) means "schema default", i.e. the srt path, never a hard failure.
-    $relayProtocolProperty = $Config.PSObject.Properties['RelayProtocol']
-    $isTcpPath = ($null -ne $relayProtocolProperty) -and ($relayProtocolProperty.Value -in 'tcp', 'confirmed')
-    if ($isTcpPath) {
-        # 260809-oc4: NO active-connect leg on the tcp path anymore -- Port is read
-        # passively below, piggybacked on the SSH leg. See the module header.
-        $reachability = $null
-    } else {
-        $reachability = Test-SrtInductionReachabilityWithRetry -RelayHost $Config.RelayHost -RelayPort $Config.RelayPort
-    }
-
-    # --- Leg 2: local tunnel-alive (tcp path only -- not applicable on the srt
-    # break-glass path, since the ssh -L forward it checks has no equivalent there).
-    if ($isTcpPath) {
-        $tunnelResult = Test-LocalTunnelProcessAlive
-    } else {
-        $tunnelResult = [pscustomobject]@{ Running = $null; Detail = $null }
-    }
+    # Port has no leg of its own: it is read passively, with the SSH leg. See the module header.
+    $tunnelResult = Test-LocalTunnelProcessAlive
 
     # --- Leg 3: SSH unit-health-and-port (optional, D-09). Pitfall 3: ssh.exe is an
     # optional Windows Feature-on-Demand, checked at poll time (not install time, since
     # the SSH leg is optional and must never block install.ps1). 260809-oc4: reached ONLY
     # through Get-ThrottledSmoothRelayUnitStates (the 60-second-throttled, cache-backed
     # seam) -- never Test-SmoothRelayHealth directly -- so no future call site can bypass
-    # the throttle. On the tcp path this SAME round trip ALSO carries Port state (the
-    # `ss`-derived PortState) -- passed -RelayPort only on the tcp path, since a TCP-only
-    # `ss` query against the srt path's UDP port would be meaningless.
+    # the throttle. This SAME round trip ALSO carries Port state (the
+    # `ss`-derived PortState).
     $sshConfigured = Test-VpsSshLegConfigured -Config $Config
     $sshExecutableAvailable = $sshConfigured -and [bool] (Get-Command 'ssh.exe' -ErrorAction SilentlyContinue)
     $unitsResult = $null
@@ -1560,8 +1321,7 @@ function Invoke-Probe {
     $readerHealth = $null
     $sshLegObservedAgeSeconds = $null
     if ($sshExecutableAvailable) {
-        $sshLegRelayPort = if ($isTcpPath) { $Config.RelayPort } else { 0 }
-        $throttledResult = Get-ThrottledSmoothRelayUnitStates -Config $Config -RelayPort $sshLegRelayPort
+        $throttledResult = Get-ThrottledSmoothRelayUnitStates -Config $Config -RelayPort $Config.RelayPort
         $unitsResult = [pscustomobject]@{ UnitStates = $throttledResult.UnitStates; Detail = $throttledResult.Detail }
         $tcpPortState = $throttledResult.PortState
         $egressStates = $throttledResult.EgressStates
@@ -1588,9 +1348,7 @@ function Invoke-Probe {
         $metrics.Add(@{ label = $metricLabel; value = $unitMetricValue; unit = '' })
     }
 
-    if (-not $isTcpPath) {
-        $metrics.Add(@{ label = 'Tunnel'; value = 'not applicable'; unit = '' })
-    } elseif ($null -eq $tunnelResult.Running) {
+    if ($null -eq $tunnelResult.Running) {
         $metrics.Add(@{ label = 'Tunnel'; value = 'unknown'; unit = '' })
     } elseif ($tunnelResult.Running) {
         $metrics.Add(@{ label = 'Tunnel'; value = 'running'; unit = '' })
@@ -1598,25 +1356,15 @@ function Invoke-Probe {
         $metrics.Add(@{ label = 'Tunnel'; value = 'not running'; unit = '' })
     }
 
-    # Port metric value -- path-dependent (260809-oc4). tcp path mirrors the exact
-    # not-configured/unknown/real-value resolution the per-unit metrics loop above
-    # already uses, since Port is now sourced from the identical SSH leg.
-    if ($isTcpPath) {
-        $portMetricValue = 'unknown'
-        if (-not $sshConfigured) {
-            $portMetricValue = 'not configured'
-        } elseif ($sshExecutableAvailable -and $null -ne $tcpPortState) {
-            $portMetricValue = $tcpPortState
-        }
-        $metrics.Add(@{ label = 'Port'; value = $portMetricValue; unit = '' })
-    } else {
-        $portMetricValue = if ($reachability.Reachable) { 'open' } else { 'closed' }
-        $metrics.Add(@{ label = 'Port'; value = $portMetricValue; unit = '' })
-
-        if ($null -ne $reachability.LatencyMilliseconds) {
-            $metrics.Add(@{ label = 'Latency'; value = [math]::Round($reachability.LatencyMilliseconds, 2); unit = 'ms' })
-        }
+    # Port: the same not-configured/unknown/real-value resolution as the units above, because it
+    # comes from the same SSH leg.
+    $portMetricValue = 'unknown'
+    if (-not $sshConfigured) {
+        $portMetricValue = 'not configured'
+    } elseif ($sshExecutableAvailable -and $null -ne $tcpPortState) {
+        $portMetricValue = $tcpPortState
     }
+    $metrics.Add(@{ label = 'Port'; value = $portMetricValue; unit = '' })
 
     # 260830-ffp/D-05: two egress indicator rows, appended after EVERY existing row on
     # both paths ('YT LV out' / 'YT RU out'). These are INDICATOR-ONLY -- they never
@@ -1627,7 +1375,7 @@ function Invoke-Probe {
     # during a normal catch-up burst.
     foreach ($egressChannelId in (Get-VpsEgressChannelIds)) {
         $matchingEgressState = if ($null -ne $egressStates) { $egressStates | Where-Object { $_.ChannelId -eq $egressChannelId } } else { $null }
-        $egressRowValue = Resolve-VpsEgressRowValue -IsTcpPath $isTcpPath -SshConfigured $sshConfigured `
+        $egressRowValue = Resolve-VpsEgressRowValue -SshConfigured $sshConfigured `
             -SshExecutableAvailable $sshExecutableAvailable -EgressState $matchingEgressState
         $egressRowUnit = if ($null -ne $matchingEgressState) { Format-VpsEgressByteTotal -BytesSent $matchingEgressState.BytesSent } else { '' }
         $metrics.Add(@{ label = "YT $($egressChannelId.ToUpperInvariant()) out"; value = $egressRowValue; unit = $egressRowUnit })
@@ -1645,7 +1393,7 @@ function Invoke-Probe {
             @{ Label = 'Rotations'; PropertyName = 'Rotations' },
             @{ Label = 'Discontinuities'; PropertyName = 'Discontinuities' })) {
         $readerHealthCount = if ($null -ne $readerHealth) { $readerHealth.($readerHealthRow.PropertyName) } else { $null }
-        $readerHealthRowValue = Resolve-VpsReaderHealthRowValue -IsTcpPath $isTcpPath -SshConfigured $sshConfigured `
+        $readerHealthRowValue = Resolve-VpsReaderHealthRowValue -SshConfigured $sshConfigured `
             -SshExecutableAvailable $sshExecutableAvailable -Count $readerHealthCount
         $readerHealthRowUnit = if ($null -ne $readerHealthCount) { ([int64] $readerHealthCount).ToString([cultureinfo]::InvariantCulture) } else { '' }
         $metrics.Add(@{ label = $readerHealthRow.Label; value = $readerHealthRowValue; unit = $readerHealthRowUnit })
@@ -1657,22 +1405,10 @@ function Invoke-Probe {
 
     # Step 1: Port leg proves the path broken -> down, unconditionally. This is the whole
     # point of D-09's precedence -- checked before any other SSH-derived signal.
-    #   srt path: unchanged, Reachable == false.
-    #   tcp path: the ss section resolved cleanly (PortState is a REAL, non-null
-    #   observation) and found neither LISTEN nor ESTABLISHED -- 'closed' outranks down
-    #   exactly like the old active-connect leg did, but an UNRESOLVED tcpPortState
-    #   ($null -- SSH not configured/available, or a garbled reply) never forces 'down'.
-    $portProvesDown = if ($isTcpPath) {
-        $sshExecutableAvailable -and ($tcpPortState -eq 'closed')
-    } else {
-        -not $reachability.Reachable
-    }
-    if ($portProvesDown) {
-        $portDownDetail = if ($isTcpPath) {
-            Add-SshLegObservationAgeNote -Detail "no LISTEN or ESTABLISHED socket found for port $($Config.RelayPort) on the VPS -- the relay's TCP ingest listener is not reachable" -ObservedAgeSeconds $sshLegObservedAgeSeconds
-        } else {
-            $reachability.Detail
-        }
+    # An UNRESOLVED port ($null -- SSH not configured/available, or a garbled reply) never
+    # forces 'down'; only a real observation of neither LISTEN nor ESTABLISHED does.
+    if ($sshExecutableAvailable -and $tcpPortState -eq 'closed') {
+        $portDownDetail = Add-SshLegObservationAgeNote -Detail "no LISTEN or ESTABLISHED socket found for port $($Config.RelayPort) on the VPS -- the relay's TCP ingest listener is not reachable" -ObservedAgeSeconds $sshLegObservedAgeSeconds
         return New-VpsProbeResult -Status 'down' -Metrics $metricsArray -Detail $portDownDetail
     }
 
@@ -1719,7 +1455,7 @@ function Invoke-Probe {
         return New-VpsProbeResult -Status 'degraded' -Metrics $metricsArray -Detail $unresolvedDetail
     }
 
-    $tunnelNotRunning = $isTcpPath -and ($null -ne $tunnelResult.Running) -and (-not $tunnelResult.Running)
+    $tunnelNotRunning = ($null -ne $tunnelResult.Running) -and (-not $tunnelResult.Running)
     if ($tunnelNotRunning) {
         return New-VpsProbeResult -Status 'degraded' -Metrics $metricsArray -Detail 'GaplessTcpRelayTunnel Scheduled Task is not running'
     }

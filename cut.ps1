@@ -1,38 +1,14 @@
 <#
 .SYNOPSIS
-Operator command: cut the stream NOW, accepting the lost backlog.
+Operator command "Skip to live": drops what the VPS does not have yet and goes on from the live
+edge of the recording.
 
-WITH RELAY_PROTOCOL=confirmed THIS IS "SKIP TO LIVE": what the VPS does not have yet is
-dropped, and the pusher starts again at the live edge of the recording. YouTube still plays
-what the VPS already has; to stop that too, use Stop now (stop.ps1 -Now). The rest of this
-header describes the older transports, where a cut leaves streaming stopped.
+.DESCRIPTION
+YouTube still plays what the VPS already has; to stop that too, use Stop now (stop.ps1 -Now).
+The recording on disk is never touched.
 
-THE DIFFERENCE FROM stop.ps1, WHICH IS THE WHOLE POINT OF HAVING BOTH. Stop is
-"the service is over": it flips the flag to 'stopped', the running pusher reads that
-as an explicit end-of-service, drains every byte already on disk to the relay, and
-exits 0. Nothing is lost, but it is not instant -- during catch-up the pusher can be
-thousands of seconds behind live, and draining that honestly takes time.
-
-Cut is "this must not be going out": wrong content is live and every second it stays
-live is worse than losing the backlog. So it kills the pusher where it stands and
-accepts that the un-sent bytes never reach YouTube. That is deliberate content loss,
-which this system otherwise exists to make impossible -- so it is a separate button
-with a separate name, never a mode of Stop.
-
-NOTHING IS DESTROYED. The recording file on disk is never touched, and neither is the
-persisted offset. The bytes are abandoned in the sense that they are not SENT now; a
-later start.ps1 resumes from the persisted offset and they go out then. Cut is
-recoverable; a deleted recording would not be.
-
-WHY THE FLAG GOES FIRST. Killing the pusher makes it exit non-zero, and
-Get-SupervisorExitDecision classifies any non-zero-but-not-2 exit as a CRASH ->
-Relaunch: a crash is not an operator stop, so the supervisor's job is to bring the
-stream back. Set the flag first and that relaunch is decided but never happens -- the
-supervisor sleeps its backoff, loops, re-reads the flag at the top of the next tick,
-sees 'stopped', and idles. Kill first and flag second, and there is a window in which
-the supervisor relaunches the very stream the operator just cut, back on air at the
-worst possible moment. The order is not a style preference; it is the correctness
-argument. tests/Cut.Tests.ps1 asserts it from inside the kill.
+The skip request is written first, then the pusher is killed. The supervisor starts it again and
+the new one finds the request.
 
 Functions are defined at top level (not wrapped in a module) so tests/Cut.Tests.ps1
 can dot-source this file and mock Stop-PusherProcesses without killing anything real
@@ -48,17 +24,8 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'lib/Logging.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/ControlFlag.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/PusherProcess.psm1')
-Import-Module (Join-Path $PSScriptRoot 'lib/Config.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/DeliveryMarkers.psm1')
 Import-Module (Join-Path $PSScriptRoot 'lib/SupervisorSingleInstance.psm1')
-
-function Test-ConfirmedTransport {
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param([Parameter(Mandatory)] [string] $ScriptRoot)
-
-    return (Read-PusherConfig -Path (Join-Path $ScriptRoot '.env')).RelayProtocol -eq 'confirmed'
-}
 
 function Test-PusherGone {
     <#
@@ -78,10 +45,10 @@ function Test-PusherGone {
     return $false
 }
 
-function Invoke-SkipToLiveCut {
+function Invoke-Cut {
     <#
     .SYNOPSIS
-    The cut for RELAY_PROTOCOL=confirmed. The request is written before the kill and the
+    The request is written before the kill and the
     control flag never says 'stopped', so no failure in here can end the stream: the
     supervisor relaunches the pusher, which finds the request.
 
@@ -150,53 +117,11 @@ function Stop-PusherProcesses {
     return $killedCount
 }
 
-function Invoke-Cut {
-    <#
-    .SYNOPSIS
-    With RELAY_PROTOCOL=confirmed: Skip to live (Invoke-SkipToLiveCut). Otherwise sets
-    desired=stopped, THEN kills the running pusher. Returns 0 -- a cut that found
-    no pusher to kill is still a successful cut (the flag is written either way), so
-    pressing Cut twice, or pressing it when nothing is running, is safe and reports
-    success rather than an error the operator would have to interpret mid-incident.
-
-    .OUTPUTS
-    Int: the process exit code for the bottom guard (0 -- the cut was carried out).
-    #>
-    [CmdletBinding()]
-    [OutputType([int])]
-    param(
-        [Parameter(Mandatory)] [string] $ControlFilePath,
-        [Parameter(Mandatory)] [string] $ScriptRoot
-    )
-
-    if (Test-ConfirmedTransport -ScriptRoot $ScriptRoot) {
-        Invoke-SkipToLiveCut -ControlFilePath $ControlFilePath -ScriptRoot $ScriptRoot
-        return 0
-    }
-
-    # FIRST, always. See this file's header: everything about the correctness of a cut
-    # is in the fact that this line has already run by the time the kill lands.
-    Set-PusherDesiredState -ControlFilePath $ControlFilePath -DesiredState 'stopped'
-
-    $killedCount = Stop-PusherProcesses -ScriptRoot $ScriptRoot
-
-    if ($killedCount -eq 0) {
-        Write-Log -Level Info -Message 'Cut: no pusher was running -- desired state is stopped, so the supervisor will not launch one.'
-        return 0
-    }
-
-    Write-Log -Level Warning -Message "Cut: stopped $killedCount pusher process(es) immediately. The un-sent backlog was NOT delivered -- this is the deliberate cost of a cut. The recording on disk is intact and a later start.ps1 resumes from the persisted byte offset."
-    return 0
-}
-
 # Only run the real cut when this script is invoked directly -- when dot-sourced
 # (tests/Cut.Tests.ps1's `. $script:CutScriptPath`), every function above is defined
 # and mockable, but nothing runs, kills, or exits. This guard is cut.ps1's single
-# process edge -- the one place `exit` belongs (Invoke-Cut returns its exit code so
-# it stays testable), exactly as supervisor.ps1's and install.ps1's bottom guards do.
+# process edge -- the one place a real cut starts, exactly as supervisor.ps1's and install.ps1's bottom guards do.
 if ($MyInvocation.InvocationName -ne '.') {
     Set-LogDirectory -Path (Join-Path $PSScriptRoot 'state/logs')
-    exit (Invoke-Cut `
-        -ControlFilePath (Get-PusherControlFilePath -ScriptRoot $PSScriptRoot) `
-        -ScriptRoot $PSScriptRoot)
+    Invoke-Cut -ControlFilePath (Get-PusherControlFilePath -ScriptRoot $PSScriptRoot) -ScriptRoot $PSScriptRoot
 }

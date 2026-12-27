@@ -41,20 +41,20 @@ Describe 'Read-TunnelSettings' -Tag 'Quick' {
         $settings.IdentityFile | Should -BeExactly 'C:\my keys\tunnel'
     }
 
-    It 'prints exactly the lines that are missing' {
-        $script:Lines.Remove('TUNNEL_VPS_PORT')
-        $script:Lines.Remove('TUNNEL_REMOTE_PORT')
+    It 'needs only the host and the user: the ports follow from RELAY_PORT and PROBE_VPS_SSH_PORT' {
+        $script:Lines = [ordered]@{ TUNNEL_VPS_HOST = '203.0.113.20'; TUNNEL_VPS_USER = 'relay'; RELAY_PORT = '9000'; PROBE_VPS_SSH_PORT = '2222' }
         Save-Lines
+        $settings = Read-TunnelSettings -EnvFilePath $script:EnvFilePath
 
-        $message = try { Read-TunnelSettings -EnvFilePath $script:EnvFilePath } catch { $_.Exception.Message }
-
-        @($message -split "`n" | Where-Object { $_ -match '^TUNNEL_' } | ForEach-Object { ($_ -split '=')[0] }) | Should -Be @('TUNNEL_VPS_PORT', 'TUNNEL_REMOTE_PORT')
+        $settings.SshPort | Should -Be 2222
+        $settings.LocalPort | Should -Be 9000
+        $settings.RemotePort | Should -Be 9000
     }
 
-    It 'names all five lines when there is no .env at all' {
+    It 'names the host and the user when there is no .env at all' {
         $message = try { Read-TunnelSettings -EnvFilePath $script:EnvFilePath } catch { $_.Exception.Message }
 
-        @($message -split "`n" | Where-Object { $_ -match '^TUNNEL_' }).Count | Should -Be 5
+        @($message -split "`n" | Where-Object { $_ -match '^TUNNEL_' } | ForEach-Object { ($_ -split '=')[0] }) | Should -Be @('TUNNEL_VPS_HOST', 'TUNNEL_VPS_USER')
     }
 
     It 'refuses <EnvKey> when it <Name>' -ForEach @(

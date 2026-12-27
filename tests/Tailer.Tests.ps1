@@ -81,128 +81,11 @@ Describe 'Tailer' -Tag 'Quick' {
         }
     }
 
-    Context 'Read-StableChunk' {
-
-        It 'returns HasStableData=$false and the new observed length when the current length differs from the last observed length' {
-            $filePath = Join-Path $TestDrive 'growing.ts'
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] 400))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength 0 -ChunkSizeBytes 65424
-
-                $result.HasStableData | Should -BeFalse
-                $result.NewObservedLength | Should -Be 400
-                $result.Bytes | Should -BeNullOrEmpty
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-
-        It 'reads the settled region (up to the prior observed length) while the file is STILL GROWING -- a continuous writer like real OBS whose length changes every poll must not stall (live-relay regression)' {
-            $filePath = Join-Path $TestDrive 'continuously-growing.ts'
-            $currentLength = 400 * 188   # what the file is NOW (grew since last poll)
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] $currentLength))
-
-            $priorObservedLength = 200 * 188   # what the previous poll saw -- settled region
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                # currentLength (75200) differs from LastObservedLength (37600) because the
-                # writer never paused. The old equality gate returned no data here forever;
-                # the fix reads up to the settled prior watermark instead.
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength $priorObservedLength -ChunkSizeBytes 65424
-
-                $result.HasStableData | Should -BeTrue
-                $result.Bytes.Length | Should -Be $priorObservedLength   # 37600 < 65424 chunk cap, so the whole settled region
-                ($result.Bytes.Length % 188) | Should -Be 0
-                $result.NewObservedLength | Should -Be $currentLength
-                # never read into the still-growing tail beyond the prior watermark
-                $fileStream.Position | Should -BeLessOrEqual $priorObservedLength
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-
-        It 'returns HasStableData=$false (retry next poll) when length is stable but fewer than 188 unread bytes remain' {
-            $filePath = Join-Path $TestDrive 'stable-small.ts'
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] 187))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength 187 -ChunkSizeBytes 65424
-
-                $result.HasStableData | Should -BeFalse
-                $result.NewObservedLength | Should -Be 187
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-
-        It 'returns a whole-188-multiple chunk, capped at the configured chunk size, when length is stable with >= 188 unread bytes' {
-            $filePath = Join-Path $TestDrive 'stable-large.ts'
-            $totalBytes = 500 * 188   # larger than the default 348*188 chunk size
-
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] $totalBytes))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength $totalBytes -ChunkSizeBytes 65424
-
-                $result.HasStableData | Should -BeTrue
-                $result.Bytes.Length | Should -Be 65424
-                ($result.Bytes.Length % 188) | Should -Be 0
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-
-        It 'aligns the returned chunk down to the nearest whole 188-byte multiple when available bytes are not an exact multiple' {
-            $filePath = Join-Path $TestDrive 'stable-partial.ts'
-            $totalBytes = 300   # 1*188 + 112 remainder
-
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] $totalBytes))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength $totalBytes -ChunkSizeBytes 65424
-
-                $result.HasStableData | Should -BeTrue
-                $result.Bytes.Length | Should -Be 188
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-
-        It 'never returns a byte count that is not a multiple of 188, across repeated calls advancing Position' {
-            $filePath = Join-Path $TestDrive 'stable-sequence.ts'
-            $totalBytes = 1000 * 188
-
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] $totalBytes))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                $chunkSizeBytes = 65424   # 348*188
-                for ($call = 0; $call -lt 3; $call++) {
-                    $result = Read-StableChunk -FileStream $fileStream -LastObservedLength $totalBytes -ChunkSizeBytes $chunkSizeBytes
-                    $result.HasStableData | Should -BeTrue
-                    ($result.Bytes.Length % 188) | Should -Be 0
-                }
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-    }
-
     Context 'Large backlog beyond Int32.MaxValue (int32-overflow-large-backlog regression)' {
 
-        It 'reads a chunk capped at ChunkSizeBytes without an Int32-overflow crash when the settled unread backlog exceeds Int32.MaxValue (>2GB outage buffer)' {
-            # A >2GB settled unread backlog is the CORE resilience scenario: a long outage
-            # grows the disk buffer past Int32.MaxValue (2147483647). Read-StableChunk must
-            # still return a capped chunk instead of crashing on [Math]::Min overload
-            # resolution (lib/Tailer.psm1:117). Build the backlog as an NTFS sparse file so
-            # the test stays fast and allocates no real multi-GB on disk: SetLength moves EOF
-            # past 2^31 bytes; sparse regions read back as zeros instantly.
+        It 'reads a chunk at a position beyond Int32.MaxValue (>2GB outage buffer)' {
+            # A long outage can grow the unread part past Int32.MaxValue. A sparse file keeps the
+            # test fast and takes no real disk space.
             $largeBacklogPath = Join-Path $TestDrive 'huge-backlog.ts'
 
             $createStream = [System.IO.FileStream]::new($largeBacklogPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)
@@ -216,54 +99,15 @@ Describe 'Tailer' -Tag 'Quick' {
 
             $fileStream = [System.IO.FileStream]::new($largeBacklogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
             try {
-                # LastObservedLength == current length and Position 0 => the whole >2GB file is
-                # settled, unread backlog. alignedUnreadBytes exceeds Int32.MaxValue and must
-                # not crash the [Math]::Min at Tailer.psm1:117.
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength $hugeBacklogLength -ChunkSizeBytes 65424
-
-                $result.HasStableData | Should -BeTrue
-                $result.Bytes.Length | Should -Be 65424           # capped at chunk size, not the 2GB backlog
-                ($result.Bytes.Length % 188) | Should -Be 0
+                $position = [int64] 2500000000
+                (Read-AvailableBytes -FileStream $fileStream -Position $position -MaximumBytes 65424).Length | Should -Be 65424
+                $fileStream.Position | Should -Be ($position + 65424)
             } finally {
                 $fileStream.Dispose()
             }
         }
     }
 
-    Context 'ChunkSizeBytes validation (IN-02)' {
-
-        It 'throws a specific error when ChunkSizeBytes is below one whole 188-byte packet' {
-            $filePath = Join-Path $TestDrive 'guard-chunk.ts'
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] 376))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                { Read-StableChunk -FileStream $fileStream -LastObservedLength 376 -ChunkSizeBytes 100 } |
-                    Should -Throw -ExpectedMessage '*must be >= 188*'
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-    }
-
-    Context 'Default chunk size (D-14)' {
-
-        It 'defaults ChunkSizeBytes to 65424 (348*188) when not explicitly supplied' {
-            $filePath = Join-Path $TestDrive 'default-chunk.ts'
-            $totalBytes = 500 * 188
-
-            [System.IO.File]::WriteAllBytes($filePath, (New-Object byte[] $totalBytes))
-
-            $fileStream = [System.IO.FileStream]::new($filePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                $result = Read-StableChunk -FileStream $fileStream -LastObservedLength $totalBytes
-
-                $result.Bytes.Length | Should -Be 65424
-            } finally {
-                $fileStream.Dispose()
-            }
-        }
-    }
 }
 
 Describe 'Tailer against a live synthetic writer' -Tag 'Integration' {
@@ -285,7 +129,7 @@ Describe 'Tailer against a live synthetic writer' -Tag 'Integration' {
         Pop-Location
     }
 
-    It 'opens without a sharing violation and reads growing, 188-aligned data while the writer holds the file open, never blocking the writer, with no skip/reorder' {
+    It 'opens without a sharing violation and reads growing data while the writer holds the file open, never blocking the writer, with no skip/reorder' {
         $targetFilePath = Join-Path $TestDrive 'live-writer.ts'
 
         $writer = Start-SyntheticMpegtsWriter -TargetFilePath $targetFilePath -IntervalMilliseconds 200 -ChunkPacketCount 20 -TotalDurationSeconds 8
@@ -311,19 +155,11 @@ Describe 'Tailer against a live synthetic writer' -Tag 'Integration' {
             $openDidNotThrow | Should -BeTrue
 
             $accumulatedBytes = [System.Collections.Generic.List[byte]]::new()
-            $lastObservedLength = 0
             $pollDeadline = (Get-Date).AddSeconds(3)
 
-            # Poll faster than the writer's flush interval (200ms) so this loop can
-            # actually observe the same length across 2 consecutive polls during the
-            # idle window between writer flushes -- otherwise reader/writer cadence
-            # can lock-step and the length never appears stable within the window.
             while ((Get-Date) -lt $pollDeadline) {
-                $chunkResult = Read-StableChunk -FileStream $tailerFileStream -LastObservedLength $lastObservedLength -ChunkSizeBytes 65424
-                $lastObservedLength = $chunkResult.NewObservedLength
-                if ($chunkResult.HasStableData -and $chunkResult.Bytes) {
-                    $accumulatedBytes.AddRange([byte[]]$chunkResult.Bytes)
-                }
+                $chunk = Read-AvailableBytes -FileStream $tailerFileStream -Position $accumulatedBytes.Count -MaximumBytes 65424
+                if ($chunk) { $accumulatedBytes.AddRange([byte[]] $chunk) }
                 Start-Sleep -Milliseconds 30
             }
 
@@ -338,8 +174,6 @@ Describe 'Tailer against a live synthetic writer' -Tag 'Integration' {
         # reader never blocked it.
         $finalWriterFileLength | Should -BeGreaterThan 0
 
-        # Accumulated bytes must be 188-aligned in total (no torn packets ever accepted).
-        ($accumulatedBytes.Count % 188) | Should -Be 0
         $accumulatedBytes.Count | Should -BeGreaterThan 0
 
         # No skip/reorder: the accumulated prefix must byte-match the corresponding

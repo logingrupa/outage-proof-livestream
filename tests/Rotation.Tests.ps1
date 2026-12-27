@@ -17,19 +17,6 @@ Describe 'Rotation' -Tag 'Quick' {
         Remove-Module Logging -ErrorAction SilentlyContinue
     }
 
-    Context 'Test-RotationDetected' {
-
-        It 'returns $true when the newest file path differs from the current path (D-02 positive signal)' {
-            $newestFile = [PSCustomObject]@{ FullName = 'C:\state\b.ts' }
-            Test-RotationDetected -NewestFile $newestFile -CurrentFilePath 'C:\state\a.ts' | Should -Be $true
-        }
-
-        It 'returns $false when the newest file path equals the current path (no rotation)' {
-            $newestFile = [PSCustomObject]@{ FullName = 'C:\state\a.ts' }
-            Test-RotationDetected -NewestFile $newestFile -CurrentFilePath 'C:\state\a.ts' | Should -Be $false
-        }
-    }
-
     Context 'Get-NewestMatchingRecordingFile' {
 
         It 'returns the FileInfo with the newest LastWriteTime among files matching the glob' {

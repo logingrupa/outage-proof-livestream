@@ -133,14 +133,6 @@
               <input type="number" id="setting-RELAY_PORT" min="1" max="65535" autocomplete="off">
             </div>
             <div class="field">
-              <label for="setting-RELAY_PROTOCOL">Relay protocol</label>
-              <select id="setting-RELAY_PROTOCOL">
-                <option value="confirmed">confirmed: the VPS confirms every byte</option>
-                <option value="tcp">tcp: older, no confirmation</option>
-                <option value="srt">srt: older, no confirmation</option>
-              </select>
-            </div>
-            <div class="field">
               <label for="setting-DASHBOARD_PORT">Dashboard port</label>
               <input type="number" id="setting-DASHBOARD_PORT" min="1" max="65535" autocomplete="off">
             </div>
@@ -151,14 +143,6 @@
             <div class="field">
               <label for="setting-RECORDING_FILENAME_GLOB">Recording file names</label>
               <input type="text" id="setting-RECORDING_FILENAME_GLOB" autocomplete="off">
-            </div>
-            <div class="field">
-              <label for="setting-STREAM_ID">Stream ID</label>
-              <input type="text" id="setting-STREAM_ID" autocomplete="off">
-            </div>
-            <div class="field">
-              <label for="setting-LATENCY_MICROSECONDS">SRT latency in microseconds</label>
-              <input type="number" id="setting-LATENCY_MICROSECONDS" min="0" autocomplete="off">
             </div>
             <div class="field">
               <label for="setting-AUTO_PICKUP">After a finished service, when a new recording appears</label>
@@ -178,7 +162,6 @@
           <summary>Technical details</summary>
           <dl class="facts">
             <div><dt>Pusher</dt><dd id="fact-state">—</dd></div>
-            <div><dt>Connection type</dt><dd id="fact-transport">—</dd></div>
             <div><dt>Recording file</dt><dd id="fact-file">—</dd></div>
             <div><dt>Confirmed of recorded</dt><dd id="fact-bytes">—</dd></div>
             <div><dt>Last confirmation</dt><dd id="fact-ack">—</dd></div>

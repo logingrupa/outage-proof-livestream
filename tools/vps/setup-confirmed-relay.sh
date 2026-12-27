@@ -1,7 +1,7 @@
 #!/bin/bash
 # setup-confirmed-relay.sh
 #
-# Installs the confirmed-delivery relay (RELAY_PROTOCOL=confirmed) on a fresh Debian 12+ or Ubuntu
+# Installs the confirmed-delivery relay on a fresh Debian 12+ or Ubuntu
 # 22.04+ VPS. Run as root, from a complete copy of this repository's tools/ directory:
 #
 #   TUNNEL_PUBLIC_KEY="$(cat relay-key.pub)" YOUTUBE_CHANNELS="main second" bash setup-confirmed-relay.sh
@@ -242,7 +242,7 @@ print_next_steps() {
         [[ " $1 " != *" $channel "* ]] || continue
         log "TO DO: fill in YT_RTMPS_URL_${channel^^}=rtmps://... in $ENV_FILE, then run this script again"
     done
-    log "PC: RELAY_PROTOCOL=confirmed, ssh user $TUNNEL_USER, forward to 127.0.0.1:$RELAY_PORT_IN_USE"
+    log "PC: ssh user $TUNNEL_USER, forward to 127.0.0.1:$RELAY_PORT_IN_USE"
 }
 
 main() {

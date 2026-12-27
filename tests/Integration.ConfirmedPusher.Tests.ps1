@@ -1,5 +1,5 @@
 # Integration.ConfirmedPusher.Tests.ps1 (against the real receiver: Integration.RealReceiver)
-# RELAY_PROTOCOL=confirmed end to end on this PC: the real loop (lib/ConfirmedPusher.psm1)
+# confirmed delivery end to end on this PC: the real loop (lib/ConfirmedPusher.psm1)
 # against Start-FakeDeliveryReceiver, which follows docs/confirmed-delivery-plan.md. Every
 # recording is random bytes, so SHA-256 equality proves that no byte was skipped, repeated
 # or reordered. No ffmpeg. The hard-kill test runs the real pusher.ps1 as a process.
@@ -49,7 +49,7 @@ Describe 'Confirmed pusher' -Tag 'Integration' {
 
     It 'survives hard kills of the real pusher process at arbitrary moments with equal SHA-256' {
         Initialize-Scenario
-        $pusherPath = New-TestTunedPusherCopy -RecordingFilePath $script:RecordingPath -RelayPort $script:Receiver.Port -RelayProtocol 'confirmed' `
+        $pusherPath = New-TestTunedPusherCopy -RecordingFilePath $script:RecordingPath -RelayPort $script:Receiver.Port `
             -StateFilePath (Join-Path $script:Settings.StateDirectory 'offset.json') -ControlFilePath $script:Settings.ControlFilePath
         $process = $null
         try {

@@ -1,5 +1,5 @@
 # DeliveryTestHelpers.psm1
-# Fixtures for RELAY_PROTOCOL=confirmed: a stand-in VPS receiver with switchable faults, the
+# Fixtures for confirmed delivery: a stand-in VPS receiver with switchable faults, the
 # real smooth-receiver.py as a process, a TCP proxy in place of the ssh tunnel, and the
 # confirmed pusher on a background thread. Loopback and free ports only.
 #

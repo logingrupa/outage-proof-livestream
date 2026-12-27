@@ -3,8 +3,9 @@
 # uses it when it starts, install.ps1 -RegisterTunnel before it registers the task, so both
 # refuse the same mistakes with the same words.
 #
-# There are no built-in hosts or ports: every relay server is somebody's own. The values end
-# up on the command line of an ssh that runs as SYSTEM, hence the strict checks.
+# Only the host and the user must be given: every relay server is somebody's own. The ports
+# follow from settings that exist anyway. The values end up on the command line of an ssh that
+# runs as SYSTEM, hence the strict checks.
 #
 # Exports: Read-TunnelSettings
 
@@ -17,9 +18,6 @@ Import-Module (Join-Path $PSScriptRoot 'Config.psm1')
 $script:RequiredSettings = @(
     @{ Name = 'VpsHost';    EnvKey = 'TUNNEL_VPS_HOST';    Example = '<address of your relay server>' }
     @{ Name = 'VpsUser';    EnvKey = 'TUNNEL_VPS_USER';    Example = '<ssh user on the relay server>' }
-    @{ Name = 'SshPort';    EnvKey = 'TUNNEL_VPS_PORT';    Example = '<ssh port of the relay server, usually 22>' }
-    @{ Name = 'LocalPort';  EnvKey = 'TUNNEL_LOCAL_PORT';  Example = '<free port on this PC, the same as RELAY_PORT>' }
-    @{ Name = 'RemotePort'; EnvKey = 'TUNNEL_REMOTE_PORT'; Example = '<port the receiver listens on at the relay server>' }
 )
 
 function Assert-HostOrUserName {
@@ -90,6 +88,14 @@ function Assert-RequiredSettingsPresent {
     throw "The tunnel is not configured. Add to '$EnvFilePath':`n$($missingLines -join "`n")"
 }
 
+function Get-FirstNonZero {
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)] [int[]] $Values)
+
+    return [int] ($Values | Where-Object { $_ -ne 0 } | Select-Object -First 1)
+}
+
 function Read-TunnelSettings {
     <#
     .SYNOPSIS
@@ -97,9 +103,12 @@ function Read-TunnelSettings {
     a command line; a blank or 0 there means "not given". Throws, naming the .env key, on a
     missing or invalid value.
 
+    Ports without a line of their own: ssh uses the port of the VPS health check (22 when that
+    is not set either), and both ends of the tunnel use RELAY_PORT.
+
     .OUTPUTS
     PSCustomObject: VpsHost, VpsUser, SshPort, LocalPort, RemotePort, IdentityFile,
-    InterfaceAlias (both may be blank), RelayProtocol.
+    InterfaceAlias (both may be blank).
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -112,12 +121,11 @@ function Read-TunnelSettings {
     $settings = [pscustomobject]@{
         VpsHost        = $config.TunnelVpsHost
         VpsUser        = $config.TunnelVpsUser
-        SshPort        = $config.TunnelVpsPort
-        LocalPort      = $config.TunnelLocalPort
-        RemotePort     = $config.TunnelRemotePort
+        SshPort        = Get-FirstNonZero $config.TunnelVpsPort, $config.ProbeVpsSshPort
+        LocalPort      = Get-FirstNonZero $config.TunnelLocalPort, $config.RelayPort
+        RemotePort     = Get-FirstNonZero $config.TunnelRemotePort, $config.RelayPort
         IdentityFile   = $config.TunnelSshIdentityFile
         InterfaceAlias = $config.TunnelInterfaceAlias
-        RelayProtocol  = $config.RelayProtocol
     }
     foreach ($settingName in @($Overrides.Keys | Where-Object { $Overrides[$_] })) { $settings.$settingName = $Overrides[$settingName] }
 

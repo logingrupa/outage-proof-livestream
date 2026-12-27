@@ -1,5 +1,5 @@
 # DeliveryMarkers.psm1
-# Two yes/no facts for RELAY_PROTOCOL=confirmed that outlive a process, each a file in the
+# Two yes/no facts for confirmed delivery that outlive a process, each a file in the
 # state directory whose existence is the answer. Its content is the Get-MonotonicSeconds time
 # it was set, which no clock change can falsify; that count restarts with the PC, so a time
 # later than now was written before a reboot.

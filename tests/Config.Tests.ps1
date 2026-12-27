@@ -38,11 +38,11 @@ Describe 'Read-DotEnvFile' -Tag 'Quick' {
 
     It 'trims surrounding whitespace and strips one layer of matching quotes' {
         $envPath = Join-Path $TestDrive '.env'
-        [System.IO.File]::WriteAllText($envPath, '  STREAM_ID  =  "church-01"  ')
+        [System.IO.File]::WriteAllText($envPath, '  OBS_PROCESS_NAME  =  "church-01"  ')
 
         $parsedValues = Read-DotEnvFile -Path $envPath
 
-        $parsedValues['STREAM_ID'] | Should -Be 'church-01'
+        $parsedValues['OBS_PROCESS_NAME'] | Should -Be 'church-01'
     }
 
     It 'skips blank lines and comment lines' {
@@ -91,9 +91,7 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
         $config.RecordingFolderPath | Should -Be 'state/'
         $config.RecordingFilenameGlob | Should -Be '*.ts'
         $config.RelayHost | Should -Be '127.0.0.1'
-        $config.RelayPort | Should -Be 8890
-        $config.StreamId | Should -Be 'church-01'
-        $config.LatencyMicroseconds | Should -Be 500000
+        $config.RelayPort | Should -Be 8891
         $config.CatchUpMultiplier | Should -Be 1.5
         $config.ObsProcessName | Should -Be 'obs64'
         $config.SessionResumeStaleAfterSeconds | Should -Be 1800
@@ -139,34 +137,24 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
         $config.RelayPort | Should -BeOfType [int]
     }
 
-    It 'defaults RelayProtocol to tcp (what an older .env without the line means) and SendCeilingBytesPerSecond to 0 when absent from .env' {
+    It 'defaults SendCeilingBytesPerSecond to 0 when absent from .env' {
         $missingPath = Join-Path $TestDrive 'does-not-exist.env'
 
         $config = Read-PusherConfig -Path $missingPath
 
-        $config.RelayProtocol | Should -BeExactly 'tcp'
         $config.SendCeilingBytesPerSecond | Should -Be 0
         $config.SendCeilingBytesPerSecond | Should -BeOfType [long]
     }
 
-    It 'reads RELAY_PROTOCOL=tcp and coerces SEND_CEILING_BYTES_PER_SECOND to [long] from .env' {
+    It 'accepts an .env from before 2.0: the old transport lines, secret included, are left out, the rest is read' {
         $envPath = Join-Path $TestDrive '.env'
-        [System.IO.File]::WriteAllText($envPath, "RELAY_PROTOCOL=tcp`nSEND_CEILING_BYTES_PER_SECOND=2000000`n")
+        [System.IO.File]::WriteAllText($envPath, "RELAY_PROTOCOL=tcp`nSRT_PASSPHRASE=canary`nSRT_NAK_REPORT=true`nSEND_CEILING_BYTES_PER_SECOND=2000000`n")
 
         $config = Read-PusherConfig -Path $envPath
 
-        $config.RelayProtocol | Should -BeExactly 'tcp'
+        $config | ConvertTo-Json | Should -Not -Match 'canary|RelayProtocol|SrtNakReport'
         $config.SendCeilingBytesPerSecond | Should -Be 2000000
         $config.SendCeilingBytesPerSecond | Should -BeOfType [long]
-    }
-
-    It 'reads an explicit RELAY_PROTOCOL=srt override from .env even though it is not the default' {
-        $envPath = Join-Path $TestDrive '.env'
-        [System.IO.File]::WriteAllText($envPath, "RELAY_PROTOCOL=srt`n")
-
-        $config = Read-PusherConfig -Path $envPath
-
-        $config.RelayProtocol | Should -BeExactly 'srt'
     }
 
     It 'defaults GrowthRateSmoothingSeconds to 30.0 [double] when GROWTH_RATE_SMOOTHING_SECONDS is absent from .env (260718-h23, DASH-BRIEF-1/2)' {
@@ -188,46 +176,23 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
         $config.GrowthRateSmoothingSeconds | Should -BeOfType [double]
     }
 
-    It 'defaults SrtStallToleranceSeconds to 30.0 [double] when SRT_STALL_TOLERANCE_SECONDS is absent from .env (Front A, 260718-j58)' {
-        $missingPath = Join-Path $TestDrive 'does-not-exist.env'
-
-        $config = Read-PusherConfig -Path $missingPath
-
-        $config.SrtStallToleranceSeconds | Should -Be 30.0
-        $config.SrtStallToleranceSeconds | Should -BeOfType [double]
-    }
-
-    It 'coerces SRT_STALL_TOLERANCE_SECONDS=8 from .env to the [double] 8.0' {
-        $envPath = Join-Path $TestDrive '.env'
-        [System.IO.File]::WriteAllText($envPath, "SRT_STALL_TOLERANCE_SECONDS=8`n")
-
-        $config = Read-PusherConfig -Path $envPath
-
-        $config.SrtStallToleranceSeconds | Should -Be 8.0
-        $config.SrtStallToleranceSeconds | Should -BeOfType [double]
-    }
-
-    It 'defaults EndOfServiceReconnectMaxDurationSeconds to 900.0 [double] and EndOfServiceReconnectMaxAttempts to 100 [int] (Front C, 260718-j58)' {
+    It 'defaults EndOfServiceReconnectMaxDurationSeconds to 900.0 [double] (Front C, 260718-j58)' {
         $missingPath = Join-Path $TestDrive 'does-not-exist.env'
 
         $config = Read-PusherConfig -Path $missingPath
 
         $config.EndOfServiceReconnectMaxDurationSeconds | Should -Be 900.0
         $config.EndOfServiceReconnectMaxDurationSeconds | Should -BeOfType [double]
-        $config.EndOfServiceReconnectMaxAttempts | Should -Be 100
-        $config.EndOfServiceReconnectMaxAttempts | Should -BeOfType [int]
     }
 
-    It 'coerces END_OF_SERVICE_RECONNECT_MAX_DURATION_SECONDS=5 and END_OF_SERVICE_RECONNECT_MAX_ATTEMPTS=3 from .env' {
+    It 'coerces END_OF_SERVICE_RECONNECT_MAX_DURATION_SECONDS=5 from .env' {
         $envPath = Join-Path $TestDrive '.env'
-        [System.IO.File]::WriteAllText($envPath, "END_OF_SERVICE_RECONNECT_MAX_DURATION_SECONDS=5`nEND_OF_SERVICE_RECONNECT_MAX_ATTEMPTS=3`n")
+        [System.IO.File]::WriteAllText($envPath, "END_OF_SERVICE_RECONNECT_MAX_DURATION_SECONDS=5`n")
 
         $config = Read-PusherConfig -Path $envPath
 
         $config.EndOfServiceReconnectMaxDurationSeconds | Should -Be 5.0
         $config.EndOfServiceReconnectMaxDurationSeconds | Should -BeOfType [double]
-        $config.EndOfServiceReconnectMaxAttempts | Should -Be 3
-        $config.EndOfServiceReconnectMaxAttempts | Should -BeOfType [int]
     }
 
     It 'defaults SrtNicName to the empty string when SRT_NIC_NAME is absent from .env (260722-xbr/NIC-TELEMETRY-01)' {
@@ -295,41 +260,13 @@ Describe 'Read-PusherConfig' -Tag 'Quick' {
         $config.TunnelSshIdentityFile | Should -Be 'C:\keys\tunnel_ed25519'
     }
 
-    It 'defaults the Tier 1 sender SRT knobs to omit values when absent from .env (debug/srt-throughput-degraded-today.md)' {
-        $missingPath = Join-Path $TestDrive 'does-not-exist.env'
-
-        $config = Read-PusherConfig -Path $missingPath
-
-        $config.SrtSendBufferBytes | Should -Be 0
-        $config.SrtSendBufferBytes | Should -BeOfType [int]
-        $config.SrtFlightFlagSizeBytes | Should -Be 0
-        $config.SrtFlightFlagSizeBytes | Should -BeOfType [int]
-        $config.SrtLossMaxTtl | Should -Be 0
-        $config.SrtLossMaxTtl | Should -BeOfType [int]
-        $config.SrtNakReport | Should -Be ''
-    }
-
-    It 'coerces the Tier 1 sender SRT knobs from .env (sndbuf/ffs/lossmaxttl int, nakreport string)' {
+    It 'coerces the log-rotation keys to their numeric types' {
         $envPath = Join-Path $TestDrive '.env'
-        [System.IO.File]::WriteAllText($envPath, "SRT_SEND_BUFFER_BYTES=67108864`nSRT_FLIGHT_FLAG_SIZE_BYTES=65536`nSRT_LOSS_MAX_TTL=4096`nSRT_NAK_REPORT=true`n")
-
-        $config = Read-PusherConfig -Path $envPath
-
-        $config.SrtSendBufferBytes | Should -Be 67108864
-        $config.SrtSendBufferBytes | Should -BeOfType [int]
-        $config.SrtFlightFlagSizeBytes | Should -Be 65536
-        $config.SrtLossMaxTtl | Should -Be 4096
-        $config.SrtNakReport | Should -Be 'true'
-    }
-
-    It 'coerces LATENCY_MICROSECONDS and the log-rotation keys to their numeric types' {
-        $envPath = Join-Path $TestDrive '.env'
-        $envContent = "LATENCY_MICROSECONDS=750000`nLOG_MAX_SIZE_BYTES=20971520`nLOG_RETENTION_COUNT=3`n"
+        $envContent = "LOG_MAX_SIZE_BYTES=20971520`nLOG_RETENTION_COUNT=3`n"
         [System.IO.File]::WriteAllText($envPath, $envContent)
 
         $config = Read-PusherConfig -Path $envPath
 
-        $config.LatencyMicroseconds | Should -Be 750000
         $config.LogMaxSizeBytes | Should -Be 20971520
         $config.LogRetentionCount | Should -Be 3
     }
@@ -552,28 +489,6 @@ Describe 'Test-PusherConfig' -Tag 'Quick' {
         }
     }
 
-    It 'returns a problem naming RELAY_PROTOCOL for an unsupported protocol value, and accepts confirmed/tcp/srt' {
-        foreach ($protocol in @('confirmed', 'tcp', 'srt')) {
-            $config = [pscustomobject]@{
-                RelayHost           = '127.0.0.1'
-                RelayPort           = 8890
-                RelayProtocol       = $protocol
-                RecordingFolderPath = $TestDrive
-            }
-
-            (Test-PusherConfig -Config $config).Count | Should -Be 0
-        }
-
-        $badConfig = [pscustomobject]@{
-            RelayHost           = '127.0.0.1'
-            RelayPort           = 8890
-            RelayProtocol       = 'udp'
-            RecordingFolderPath = $TestDrive
-        }
-
-        ((Test-PusherConfig -Config $badConfig) -join "`n") | Should -Match 'RELAY_PROTOCOL'
-    }
-
     It 'returns a problem naming RECORDING_FOLDER_PATH when the folder does not exist' {
         $config = [pscustomobject]@{
             RelayHost           = '127.0.0.1'
@@ -770,12 +685,12 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
         $originalLines = @('RELAY_PORT=8890')
         [System.IO.File]::WriteAllText($envPath, ($originalLines -join "`n") + "`n")
 
-        $result = Write-DotEnvFile -Path $envPath -Changes @{ STREAM_ID = 'church-02' }
+        $result = Write-DotEnvFile -Path $envPath -Changes @{ OBS_PROCESS_NAME = 'church-02' }
 
         $result.Success | Should -BeTrue
         $writtenLines = @(Get-Content -LiteralPath $envPath -Encoding utf8)
         $writtenLines[0] | Should -Be 'RELAY_PORT=8890'
-        $writtenLines[1] | Should -Be 'STREAM_ID=church-02'
+        $writtenLines[1] | Should -Be 'OBS_PROCESS_NAME=church-02'
         $writtenLines.Count | Should -Be 2
     }
 
@@ -821,10 +736,10 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
         [System.IO.File]::WriteAllText($envPath, $originalContent)
 
         $injectedValue = "church-01`nRELAY_HOST=attacker.example"
-        $result = Write-DotEnvFile -Path $envPath -Changes @{ STREAM_ID = $injectedValue }
+        $result = Write-DotEnvFile -Path $envPath -Changes @{ OBS_PROCESS_NAME = $injectedValue }
 
         $result.Success | Should -BeFalse
-        ($result.Problems -join "`n") | Should -Match 'STREAM_ID'
+        ($result.Problems -join "`n") | Should -Match 'OBS_PROCESS_NAME'
         ($result.Problems -join "`n") | Should -Match 'newline'
         [System.IO.File]::ReadAllText($envPath) | Should -Be $originalContent
     }
@@ -835,7 +750,7 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
         [System.IO.File]::WriteAllText($envPath, $originalContent)
 
         $injectedValue = "church-01`r`nRELAY_HOST=attacker.example"
-        $result = Write-DotEnvFile -Path $envPath -Changes @{ STREAM_ID = $injectedValue }
+        $result = Write-DotEnvFile -Path $envPath -Changes @{ OBS_PROCESS_NAME = $injectedValue }
 
         $result.Success | Should -BeFalse
         [System.IO.File]::ReadAllText($envPath) | Should -Be $originalContent
@@ -845,10 +760,10 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
         $envPath = Join-Path $TestDrive '.env'
         [System.IO.File]::WriteAllText($envPath, "RELAY_PORT=8890`n")
 
-        Write-DotEnvFile -Path $envPath -Changes @{ STREAM_ID = 'church-99' } | Out-Null
+        Write-DotEnvFile -Path $envPath -Changes @{ OBS_PROCESS_NAME = 'church-99' } | Out-Null
         $parsedValues = Read-DotEnvFile -Path $envPath
 
-        $parsedValues['STREAM_ID'] | Should -Be 'church-99'
+        $parsedValues['OBS_PROCESS_NAME'] | Should -Be 'church-99'
     }
 
     It 'preserves a value containing = intact, without re-splitting its own output' {
@@ -866,12 +781,12 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
         $envPath = Join-Path $TestDrive 'fresh.env'
         Test-Path -LiteralPath $envPath | Should -BeFalse
 
-        { $script:result = Write-DotEnvFile -Path $envPath -Changes @{ STREAM_ID = 'church-03' } } | Should -Not -Throw
+        { $script:result = Write-DotEnvFile -Path $envPath -Changes @{ OBS_PROCESS_NAME = 'church-03' } } | Should -Not -Throw
 
         $script:result.Success | Should -BeTrue
         $parsedValues = Read-DotEnvFile -Path $envPath
         $parsedValues.Count | Should -Be 1
-        $parsedValues['STREAM_ID'] | Should -Be 'church-03'
+        $parsedValues['OBS_PROCESS_NAME'] | Should -Be 'church-03'
     }
 
     It 'leaves no *.tmp file in the directory after a successful write' {
@@ -885,14 +800,14 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
 
     It 'preserves quoting on an untouched line when a different key is patched' {
         $envPath = Join-Path $TestDrive '.env'
-        $originalLines = @("STREAM_ID='church-01'", 'RELAY_PORT=8890')
+        $originalLines = @("OBS_PROCESS_NAME='church-01'", 'RELAY_PORT=8890')
         [System.IO.File]::WriteAllText($envPath, ($originalLines -join "`n") + "`n")
 
         $result = Write-DotEnvFile -Path $envPath -Changes @{ RELAY_PORT = 9000 }
 
         $result.Success | Should -BeTrue
         $writtenLines = @(Get-Content -LiteralPath $envPath -Encoding utf8)
-        $writtenLines[0] | Should -Be "STREAM_ID='church-01'"
+        $writtenLines[0] | Should -Be "OBS_PROCESS_NAME='church-01'"
     }
 
     It 'exports Write-DotEnvFile' {
@@ -933,59 +848,6 @@ Describe 'Write-DotEnvFile' -Tag 'Quick' {
 
         $parsedValues = Read-DotEnvFile -Path $envPath
         $parsedValues['PROBE_VPS_ENABLED'] | Should -Be 'True'
-    }
-}
-
-Describe 'Get-RedactedConfig' -Tag 'Quick' {
-
-    BeforeEach {
-        Push-Location $TestDrive
-        Remove-Module Config -ErrorAction SilentlyContinue
-        Remove-Module Logging -ErrorAction SilentlyContinue
-        Import-Module $script:LoggingModulePath -Force
-        Import-Module $script:ConfigModulePath -Force
-    }
-
-    AfterEach {
-        Remove-Module Config -ErrorAction SilentlyContinue
-        Remove-Module Logging -ErrorAction SilentlyContinue
-        Pop-Location
-    }
-
-    It 'masks SrtPassphrase so the raw value never appears in the redacted view' {
-        $realPassphrase = 'super-secret-church-passphrase-value'
-        $config = [pscustomobject]@{
-            RelayHost     = '127.0.0.1'
-            SrtPassphrase = $realPassphrase
-        }
-
-        $redacted = Get-RedactedConfig -Config $config
-
-        ($redacted | Out-String) | Should -Not -Match ([regex]::Escape($realPassphrase))
-        $redacted.SrtPassphrase | Should -Not -Be $realPassphrase
-    }
-
-    It 'leaves a blank SrtPassphrase blank (nothing to redact)' {
-        $config = [pscustomobject]@{
-            RelayHost     = '127.0.0.1'
-            SrtPassphrase = ''
-        }
-
-        $redacted = Get-RedactedConfig -Config $config
-
-        $redacted.SrtPassphrase | Should -Be ''
-    }
-
-    It 'does not mutate the original config object' {
-        $realPassphrase = 'another-secret-value'
-        $config = [pscustomobject]@{
-            RelayHost     = '127.0.0.1'
-            SrtPassphrase = $realPassphrase
-        }
-
-        Get-RedactedConfig -Config $config | Out-Null
-
-        $config.SrtPassphrase | Should -Be $realPassphrase
     }
 }
 

@@ -7,7 +7,6 @@ import { howItWorks } from './howItWorks'
 import { zeroCounters } from './zeroCounters'
 import { dashboard } from './dashboard'
 import { quickstart } from './quickstart'
-import { transport } from './transport'
 import { requirements } from './requirements'
 import { faq } from './faq'
 import { mission } from './mission'
@@ -23,7 +22,6 @@ export const en: SiteCopy = {
   zeroCounters,
   dashboard,
   quickstart,
-  transport,
   requirements,
   faq,
   mission,

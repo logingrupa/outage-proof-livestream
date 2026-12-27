@@ -171,7 +171,7 @@ BeforeAll {
         New-Item -ItemType Directory -Path $scriptRoot -Force | Out-Null
 
         $envFilePath = Join-Path $scriptRoot '.env'
-        $envFixtureContent = "# integration test fixture .env`n`nRELAY_PORT=8890`nRELAY_PROTOCOL=tcp`nSRT_PASSPHRASE=canary-do-not-leak`nMY_OWN_NOTE=keepme`n"
+        $envFixtureContent = "# integration test fixture .env`n`nRELAY_PORT=8890`nSRT_PASSPHRASE=canary-do-not-leak`nMY_OWN_NOTE=keepme`n"
         [System.IO.File]::WriteAllText($envFilePath, $envFixtureContent)
 
         $recordingFolderPath = Join-Path $workDir 'recordings'
@@ -502,15 +502,12 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
         }
     }
 
-    It 'cut over <Transport>, through the supervisor''s own dashboard host: pusher killed, flag <DesiredState>, skip requested=<IsSkipRequested>' -ForEach @(
-        @{ Transport = 'confirmed'; DesiredState = 'streaming'; IsSkipRequested = $true }
-        @{ Transport = 'tcp'; DesiredState = 'stopped'; IsSkipRequested = $false }
-    ) {
+    It 'cut, through the supervisor''s own dashboard host: pusher killed, flag still streaming, skip requested' {
         # An install of its own, because Start-DashboardHost loads everything from ScriptRoot.
-        $scriptRoot = Join-Path $TestDrive "install-$Transport"
+        $scriptRoot = Join-Path $TestDrive 'install-cut'
         New-Item -ItemType Directory -Path (Join-Path $scriptRoot 'state') -Force | Out-Null
         foreach ($name in 'lib', 'dashboard', 'cut.ps1') { Copy-Item -LiteralPath (Join-Path $script:RepoRootPath $name) -Destination $scriptRoot -Recurse }
-        Set-Content -LiteralPath (Join-Path $scriptRoot '.env') -Value "RELAY_HOST=127.0.0.1`nRELAY_PROTOCOL=$Transport"
+        Set-Content -LiteralPath (Join-Path $scriptRoot '.env') -Value "RELAY_HOST=127.0.0.1"
         $controlFilePath = Join-Path $scriptRoot 'state/control.json'
         $skipRequestPath = Join-Path $scriptRoot 'state/skip-to-live.marker'
         . (Join-Path $script:RepoRootPath 'supervisor.ps1')
@@ -532,8 +529,8 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
 
             $response.StatusCode | Should -Be 200 -Because $response.Content
             $pusher.WaitForExit(5000) | Should -BeTrue
-            (Get-Content -LiteralPath $controlFilePath -Raw | ConvertFrom-Json).desired | Should -Be $DesiredState
-            Test-Path -LiteralPath $skipRequestPath | Should -Be $IsSkipRequested
+            (Get-Content -LiteralPath $controlFilePath -Raw | ConvertFrom-Json).desired | Should -Be 'streaming'
+            Test-Path -LiteralPath $skipRequestPath | Should -BeTrue
         } finally {
             Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
             Stop-DashboardIntegrationFakePusherProcess -Process $pusher
@@ -665,7 +662,7 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
                 -Headers @{ Origin = "http://localhost:$($dashboardHost.Port)" } -UseBasicParsing -SkipHttpErrorCheck
 
             $response.StatusCode | Should -Be 200
-            (Get-PusherDesiredState -ControlFilePath $fixture.ControlFilePath) | Should -Be 'stopped' `
+            Test-Path -LiteralPath (Join-Path $fixture.ScriptRoot 'state/skip-to-live.marker') | Should -BeTrue `
                 -Because 'a check that rejects everything is not a working control -- the real dashboard page must not be blocked'
         } finally {
             Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
@@ -751,7 +748,6 @@ Describe 'Dashboard end-to-end: real listener, real HTTP, real attacks (phase 05
 
             $response.StatusCode | Should -Be 200
             $response.Content | Should -Not -Match 'canary-do-not-leak' -Because 'the raw SRT passphrase must never reach the HTTP surface'
-            $response.Content | Should -Match '\*\*\*REDACTED\*\*\*' -Because 'Get-RedactedConfig must be what actually serves this route'
         } finally {
             Stop-DashboardIntegrationHost -DashboardHost $dashboardHost
         }

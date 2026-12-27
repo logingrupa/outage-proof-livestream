@@ -20,12 +20,9 @@
   const SETTINGS = {
     RELAY_HOST: "RelayHost",
     RELAY_PORT: "RelayPort",
-    RELAY_PROTOCOL: "RelayProtocol",
     DASHBOARD_PORT: "DashboardPort",
     RECORDING_FOLDER_PATH: "RecordingFolderPath",
     RECORDING_FILENAME_GLOB: "RecordingFilenameGlob",
-    STREAM_ID: "StreamId",
-    LATENCY_MICROSECONDS: "LatencyMicroseconds",
     AUTO_PICKUP: "AutoPickupEnabled",
   };
 
@@ -231,7 +228,6 @@
     const orDash = (value) => (value === null || value === undefined || value === "" ? "—" : String(value));
     const facts = {
       state: orDash(viewModel.ConnectionState),
-      transport: orDash(viewModel.RelayProtocol),
       file: viewModel.RecordingFilePath ? fileNameOf(viewModel.RecordingFilePath) : "—",
       bytes: `${Format.formatBytes(delivery.confirmedBytes)} of ${Format.formatBytes(delivery.recordedBytes)}`,
       ack: snapshot.ackAgeSeconds === null ? "—" : `${Format.formatAge(snapshot.ackAgeSeconds)} ago`,

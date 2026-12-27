@@ -65,7 +65,7 @@ Describe 'Real pusher and real receiver' -Tag 'Integration' {
     }
 
     It 'delivers a growing recording with equal SHA-256 through connection drops, a receiver kill and a pusher kill' {
-        $script:PusherPath = New-TestTunedPusherCopy -RecordingFilePath $script:RecordingPath -RelayPort $script:Proxy.Port -RelayProtocol 'confirmed' `
+        $script:PusherPath = New-TestTunedPusherCopy -RecordingFilePath $script:RecordingPath -RelayPort $script:Proxy.Port `
             -StateFilePath (Join-Path $script:Settings.StateDirectory 'offset.json') -ControlFilePath $script:Settings.ControlFilePath
         Start-Receiver
         Add-RandomBytes -Path $script:RecordingPath -Count 2000000

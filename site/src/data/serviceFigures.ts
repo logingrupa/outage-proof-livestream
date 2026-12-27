@@ -1,4 +1,4 @@
-// Measured facts from ONE service (2026-08-16) on the older tcp transport, which counted a
+// Measured facts from ONE service (2026-08-16) on the previous version, which counted a
 // byte as sent when it left the PC. Each is traceable to a source:
 //
 //   duration    state/session.json + stats.json -- 9739.7s

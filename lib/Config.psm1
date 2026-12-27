@@ -43,7 +43,7 @@
 # Never throws, even on a torn/locked read racing Write-DotEnvFile's atomic move.
 #
 # Exports: Read-DotEnvFile, Read-PusherConfig, Test-PusherConfig,
-#          Resolve-PusherConfigPaths, Get-RedactedConfig, Write-DotEnvFile,
+#          Resolve-PusherConfigPaths, Write-DotEnvFile,
 #          Read-LiveTunableOverrides, ConvertTo-BytesPerSecondFromMegabitsPerSecond,
 #          ConvertTo-MegabitsPerSecondFromBytesPerSecond
 
@@ -69,63 +69,22 @@ $script:ConfigSchema = @(
     @{ EnvKey = 'RECORDING_FOLDER_PATH';                Property = 'RecordingFolderPath';                Type = 'string'; Default = 'state/' }
     @{ EnvKey = 'RECORDING_FILENAME_GLOB';               Property = 'RecordingFilenameGlob';               Type = 'string'; Default = '*.ts' }
     @{ EnvKey = 'RELAY_HOST';                            Property = 'RelayHost';                           Type = 'string'; Default = '127.0.0.1' }
-    @{ EnvKey = 'RELAY_PORT';                            Property = 'RelayPort';                           Type = 'int';    Default = 8890 }
-    # RELAY_PROTOCOL: 'confirmed', 'tcp' or 'srt'. The default stays 'tcp', because it is what
-    # an existing .env without this line has always meant, and that install's relay server
-    # does not speak 'confirmed'. New installs get 'confirmed': install.ps1 writes the line
-    # into the .env it creates. 'confirmed' sends the recording's
-    # raw bytes and counts only what the VPS reports as stored; it needs the receiver in
-    # tools/smooth-relay/smooth-receiver.py (docs/confirmed-delivery-plan.md). The other two
-    # push through ffmpeg and stay until two services have passed on 'confirmed'.
-    # 'srt' needs a libsrt-enabled ffmpeg on both ends. 'tcp' replaced it as the older
-    # default because plain TCP's own congestion control paces the send, which replaces SRT file-mode's retransmission-based recovery -- on an
-    # uncontrolled network path that retransmission behaviour can feed back on itself into a
-    # storm: loss triggers retransmits, retransmits add load, more load causes more loss.
-    # That is exactly what happened in production on 2026-07-26, which is why 'tcp' became
-    # the safer choice of the two. With 'tcp' or 'confirmed' every SRT_* knob and
-    # LATENCY_MICROSECONDS is ignored.
-    @{ EnvKey = 'RELAY_PROTOCOL';                        Property = 'RelayProtocol';                       Type = 'string'; Default = 'tcp' }
+    @{ EnvKey = 'RELAY_PORT';                            Property = 'RelayPort';                           Type = 'int';    Default = 8891 }
     # --- Probe framework, off by default (D-14/MON-03). PROBE_VPS_ENABLED is the FIRST
     # schema row to use Type = 'bool' -- ConvertTo-CoercedConfigValue's [bool]::Parse case
     # already exists and is tested (RESEARCH Pitfall 4), this is just its first real
     # consumer. The SSH keys are OPTIONAL: the VPS probe reaches reachability+latency with
     # zero credentials (D-09) and reuses RELAY_HOST/RELAY_PORT above (D-10) -- no duplicate
-    # relay address. PROBE_VPS_SSH_KEYPATH is a filesystem PATH, not key material, so it is
-    # deliberately NOT added to Get-RedactedConfig below (D-09/RESEARCH). If a future
-    # password-shaped credential is ever added to this schema, it MUST follow the exact
-    # Get-RedactedConfig / SrtPassphrase precedent (blank stays blank, a set value becomes
-    # the fixed '***REDACTED***' placeholder, never a substring/hash of the real value).
+    # relay address. No setting in this list is a secret: the whole list is logged and served to
+    # the dashboard. PROBE_VPS_SSH_KEYPATH is a path, not key material.
     @{ EnvKey = 'PROBE_VPS_ENABLED';                     Property = 'ProbeVpsEnabled';                     Type = 'bool';   Default = $false }
     @{ EnvKey = 'PROBE_VPS_SSH_HOST';                    Property = 'ProbeVpsSshHost';                     Type = 'string'; Default = '' }
     @{ EnvKey = 'PROBE_VPS_SSH_USER';                    Property = 'ProbeVpsSshUser';                     Type = 'string'; Default = '' }
     @{ EnvKey = 'PROBE_VPS_SSH_KEYPATH';                 Property = 'ProbeVpsSshKeyPath';                  Type = 'string'; Default = '' }
     # PROBE_VPS_SSH_PORT (CHUR-02/D-07): the SSH port used for the optional VPS health
     # probe above. Defaults to the standard SSH port, 22 -- set it only if the relay's
-    # SSH daemon listens somewhere non-standard (e.g. behind a NAT port-forward). A port
-    # is not key material (same reasoning as PROBE_VPS_SSH_KEYPATH above), so this row
-    # is deliberately NOT added to Get-RedactedConfig below.
+    # SSH daemon listens somewhere non-standard (e.g. behind a NAT port-forward).
     @{ EnvKey = 'PROBE_VPS_SSH_PORT';                    Property = 'ProbeVpsSshPort';                     Type = 'int';    Default = 22 }
-    @{ EnvKey = 'STREAM_ID';                             Property = 'StreamId';                            Type = 'string'; Default = 'church-01' }
-    @{ EnvKey = 'LATENCY_MICROSECONDS';                  Property = 'LatencyMicroseconds';                 Type = 'int';    Default = 500000 }
-    # SRT_MAXBW_BYTES_PER_SECOND (.planning/debug/srt-throughput-degraded-today.md): hard
-    # ceiling on aggregate SRT send bandwidth (originals + retransmits), in BYTES/sec.
-    # Default 0 = maxbw OMITTED (libsrt unlimited). The capped-maxbw direction was FALSIFIED
-    # during the Tier-1 debug cycle -- it starved the retransmits a lossy path needs -- and a
-    # positive maxbw also rate-caps the close-time flush, dropping the stream's tail bytes at
-    # every clean finish (measured: 564-byte shortfall in the D-20 byte-match test). Opt in
-    # explicitly via .env only with a measured reason. See FfmpegProcess.psm1.
-    @{ EnvKey = 'SRT_MAXBW_BYTES_PER_SECOND';            Property = 'SrtMaxBandwidthBytesPerSecond';       Type = 'int';    Default = 0 }
-    # TIER 1 sender-side SRT buffer/window tuning (.planning/debug/srt-throughput-degraded-today.md).
-    # These ENLARGE sender buffering / reorder tolerance (the opposite of the falsified maxbw cap)
-    # so a loss burst on a lossy or bandwidth-constrained upstream path is ridden out instead of
-    # stalling the feed, and mirror the relay listener's receiver-side sizing (ffs=65536,
-    # rcvbuf=64MB, lossmaxttl=4096). Each default OMITS the option (libsrt default = exact pre-Tier-1 behaviour)
-    # so shipping them changes nothing until an operator opts in; the one-line revert per knob is
-    # setting the .env value back to 0 (blank for SRT_NAK_REPORT). See FfmpegProcess.psm1.
-    @{ EnvKey = 'SRT_SEND_BUFFER_BYTES';                 Property = 'SrtSendBufferBytes';                  Type = 'int';    Default = 0 }
-    @{ EnvKey = 'SRT_FLIGHT_FLAG_SIZE_BYTES';            Property = 'SrtFlightFlagSizeBytes';              Type = 'int';    Default = 0 }
-    @{ EnvKey = 'SRT_LOSS_MAX_TTL';                      Property = 'SrtLossMaxTtl';                       Type = 'int';    Default = 0 }
-    @{ EnvKey = 'SRT_NAK_REPORT';                        Property = 'SrtNakReport';                        Type = 'string'; Default = '' }
     @{ EnvKey = 'CATCH_UP_MULTIPLIER';                   Property = 'CatchUpMultiplier';                   Type = 'double'; Default = 1.5 }
     # SEND_CEILING_BYTES_PER_SECOND (2026-07-26 incident): ABSOLUTE send-rate cap in bytes/sec.
     # When > 0 it REPLACES the CatchUpMultiplier x record-rate ceiling entirely -- the send rate
@@ -165,10 +124,9 @@ $script:ConfigSchema = @(
     # of SESSION_RESUME_STALE_AFTER_SECONDS above, deliberately a SEPARATE knob -- the two
     # questions have different blast radii (resume trusts a persisted offset; the start
     # pick decides whether to open a file at all). The decimal literal 300.0 is required
-    # (not 300), same whole-number-double rule as GROWTH_RATE_SMOOTHING_SECONDS /
-    # SRT_STALL_TOLERANCE_SECONDS above -- or the no-override path returns an uncoerced [int].
+    # (not 300), same whole-number-double rule as GROWTH_RATE_SMOOTHING_SECONDS
+    # above -- or the no-override path returns an uncoerced [int].
     @{ EnvKey = 'RECORDING_START_STALE_AFTER_SECONDS';  Property = 'RecordingStartStaleAfterSeconds';     Type = 'double'; Default = 300.0 }
-    @{ EnvKey = 'SRT_PASSPHRASE';                        Property = 'SrtPassphrase';                       Type = 'string'; Default = '' }
     # AUTO_PICKUP (260718-epo, T-epo-01): default OFF, matching the ControlFlag.psm1
     # "never stream unattended" bias verbatim -- a strictly-newer recording appearing
     # after a clean finish is ALWAYS detected/surfaced (Get-NewRecordingPickupDecision),
@@ -176,14 +134,6 @@ $script:ConfigSchema = @(
     # Self-wiring (the 06-03 decision): no other Config code changes needed, this row
     # alone makes Read-PusherConfig/Write-DotEnvFile/Test-PusherConfig handle it.
     @{ EnvKey = 'AUTO_PICKUP';                           Property = 'AutoPickupEnabled';                   Type = 'bool';   Default = $false }
-    # SRT_STALL_TOLERANCE_SECONDS (260718-j58/Front A/HARDEN-A): how long the pusher
-    # holds ONE SRT session through transient bond backpressure (ffmpeg's stdin write
-    # not completing while the process is still alive) before giving up and escalating
-    # to the existing NetworkDeath reconnect machinery. A genuinely dead link still
-    # reconnects within this bound -- a stall never holds forever (T-j58-01). The
-    # decimal literal 30.0 is required (not 30), same whole-number-double rule as
-    # GROWTH_RATE_SMOOTHING_SECONDS above.
-    @{ EnvKey = 'SRT_STALL_TOLERANCE_SECONDS';           Property = 'SrtStallToleranceSeconds';            Type = 'double'; Default = 30.0 }
     # END_OF_SERVICE_RECONNECT_MAX_DURATION_SECONDS / END_OF_SERVICE_RECONNECT_MAX_ATTEMPTS
     # (260718-j58/Front C/EOS-DRAIN-01): the bounded give-up ceiling for the
     # end-of-service drain's reconnect-through-a-relay-drop behavior (Task 4) -- once
@@ -191,7 +141,6 @@ $script:ConfigSchema = @(
     # 'finished-with-undelivered-backlog' rather than reconnecting forever against a
     # relay that is never coming back. The decimal literal 900.0 is required (not 900).
     @{ EnvKey = 'END_OF_SERVICE_RECONNECT_MAX_DURATION_SECONDS'; Property = 'EndOfServiceReconnectMaxDurationSeconds'; Type = 'double'; Default = 900.0 }
-    @{ EnvKey = 'END_OF_SERVICE_RECONNECT_MAX_ATTEMPTS';         Property = 'EndOfServiceReconnectMaxAttempts';         Type = 'int';    Default = 100 }
     # SRT_NIC_NAME (260722-xbr/NIC-TELEMETRY-01): overrides Resolve-SrtNicName's
     # Find-NetRoute auto-detection of the SRT-path adapter (the NIC that routes to
     # RELAY_HOST). Blank (the default) means "auto-detect"; a non-blank operator
@@ -207,8 +156,8 @@ $script:ConfigSchema = @(
     @{ EnvKey = 'VPS_ROUTE_PREFIX';                      Property = 'VpsRoutePrefix';                      Type = 'string'; Default = '' }
     @{ EnvKey = 'VPS_ROUTE_NEXT_HOP';                    Property = 'VpsRouteNextHop';                     Type = 'string'; Default = '' }
     # TUNNEL_*: the ssh tunnel to the relay server, read and checked by TunnelSettings.psm1.
-    # No defaults, because every relay server is somebody's own; 0 and blank mean "not set".
-    # TUNNEL_SSH_IDENTITY_FILE is a file PATH, not key material, so it is not redacted.
+    # Only host and user are needed: a port of 0 follows from RELAY_PORT and
+    # PROBE_VPS_SSH_PORT, and install.ps1 finds the adapter.
     @{ EnvKey = 'TUNNEL_VPS_HOST';                       Property = 'TunnelVpsHost';                       Type = 'string'; Default = '' }
     @{ EnvKey = 'TUNNEL_VPS_USER';                       Property = 'TunnelVpsUser';                       Type = 'string'; Default = '' }
     @{ EnvKey = 'TUNNEL_SSH_IDENTITY_FILE';              Property = 'TunnelSshIdentityFile';               Type = 'string'; Default = '' }
@@ -222,30 +171,9 @@ $script:ConfigSchema = @(
 
     # --- Internal safety constants, code-default only, NEVER read from .env (D-06) ---
     @{ EnvKey = $null; Property = 'StateFilePath';                         Type = 'string'; Default = 'state/offset.json' }
-    @{ EnvKey = $null; Property = 'PacketSizeBytes';                       Type = 'int';    Default = 1316 }
-    @{ EnvKey = $null; Property = 'LingerSeconds';                         Type = 'int';    Default = 4 }
     @{ EnvKey = $null; Property = 'ChunkSizeBytes';                        Type = 'int';    Default = 65424 }
     @{ EnvKey = $null; Property = 'PollIntervalMilliseconds';              Type = 'int';    Default = 250 }
-    @{ EnvKey = $null; Property = 'PersistIntervalMilliseconds';           Type = 'int';    Default = 250 }
-    @{ EnvKey = $null; Property = 'PersistIntervalBytes';                  Type = 'int';    Default = 262144 }
-    @{ EnvKey = $null; Property = 'WatchdogTimeoutMilliseconds';           Type = 'int';    Default = 5000 }
-    @{ EnvKey = $null; Property = 'ColdStartResumeMarginBytes';            Type = 'int';    Default = 65424 }
-    @{ EnvKey = $null; Property = 'TargetLowSeconds';                      Type = 'int';    Default = 5 }
-    @{ EnvKey = $null; Property = 'TargetHighSeconds';                     Type = 'int';    Default = 10 }
     @{ EnvKey = $null; Property = 'BackoffBaseMilliseconds';               Type = 'int';    Default = 1000 }
-    @{ EnvKey = $null; Property = 'BackoffCeilingMilliseconds';            Type = 'int';    Default = 30000 }
-    @{ EnvKey = $null; Property = 'FfmpegCrashRestartDelayMilliseconds';   Type = 'int';    Default = 200 }
-    @{ EnvKey = $null; Property = 'ResumeMarginFloorBytes';                Type = 'int';    Default = 65424 }
-    @{ EnvKey = $null; Property = 'ResumeMarginCeilingBytes';              Type = 'int';    Default = 2097152 }
-    # Fixed resume margin for RELAY_PROTOCOL=tcp: ssh -L accepts bytes locally long before
-    # the VPS has them, and keeps accepting while the VPS refuses the forward. Measured on
-    # 2026-12-27: ~10.7 MB lost when the link died, up to ~9 MB accepted by a refused
-    # forward. 89240 * 188 bytes, ~16 MB (~5 s of a 26 Mbit/s recording).
-    @{ EnvKey = $null; Property = 'TcpResumeMarginBytes';                  Type = 'int';    Default = 16777120 }
-    @{ EnvKey = $null; Property = 'SustainedHealthyWindowSeconds';         Type = 'int';    Default = 45 }
-    @{ EnvKey = $null; Property = 'SrtConnectionTimeoutMicroseconds';      Type = 'int';    Default = 3000000 }
-    @{ EnvKey = $null; Property = 'NetworkDeathDetectionDelaySeconds';     Type = 'double'; Default = 10.0 }
-    @{ EnvKey = $null; Property = 'FfmpegPath';                            Type = 'string'; Default = 'ffmpeg' }
     @{ EnvKey = $null; Property = 'GrowthStallDegradedWindowSeconds';      Type = 'int';    Default = 90 }
 )
 
@@ -700,14 +628,6 @@ function Test-PusherConfig {
         $problems.Add("RELAY_PORT '$($Config.RelayPort)' is not a valid port number (must be 1-65535)")
     }
 
-    # Property-existence guard: Test-PusherConfig accepts partial config objects (its own
-    # test precedent passes only the three original keys), so a missing RelayProtocol means
-    # "schema default", never a validation problem.
-    $relayProtocolProperty = $Config.PSObject.Properties['RelayProtocol']
-    if ($null -ne $relayProtocolProperty -and $relayProtocolProperty.Value -notin @('confirmed', 'tcp', 'srt')) {
-        $problems.Add("RELAY_PROTOCOL '$($relayProtocolProperty.Value)' is not supported (must be 'confirmed', 'tcp' or 'srt')")
-    }
-
     # DIAL-02 bounds (CR-01): the same clamps Read-LiveTunableOverrides applies on the
     # ~1s hot-loop poll must also gate the persistent path (dashboard Save-Settings ->
     # Write-DotEnvFile -> Test-PusherConfig, and pusher startup) -- otherwise a value
@@ -797,26 +717,4 @@ function Resolve-PusherConfigPaths {
     return $resolved
 }
 
-function Get-RedactedConfig {
-    <#
-    .SYNOPSIS
-    Returns a shallow copy of Config with SrtPassphrase masked, so a caller can
-    safely log-dump the whole object without leaking the SRT AES passphrase
-    (D-07, T-04-02) -- a blank passphrase stays blank (nothing to redact), a
-    set passphrase becomes a fixed placeholder string, never a substring/hash
-    of the real value. The source Config object is never mutated.
-    #>
-    [CmdletBinding()]
-    [OutputType([pscustomobject])]
-    param(
-        [Parameter(Mandatory)] $Config
-    )
-
-    $redacted = $Config.PSObject.Copy()
-    if ($redacted.PSObject.Properties['SrtPassphrase']) {
-        $redacted.SrtPassphrase = if ([string]::IsNullOrEmpty($Config.SrtPassphrase)) { '' } else { '***REDACTED***' }
-    }
-    return $redacted
-}
-
-Export-ModuleMember -Function Read-DotEnvFile, Read-PusherConfig, Test-PusherConfig, Resolve-PusherConfigPaths, Get-RedactedConfig, Write-DotEnvFile, Read-LiveTunableOverrides, ConvertTo-BytesPerSecondFromMegabitsPerSecond, ConvertTo-MegabitsPerSecondFromBytesPerSecond
+Export-ModuleMember -Function Read-DotEnvFile, Read-PusherConfig, Test-PusherConfig, Resolve-PusherConfigPaths, Write-DotEnvFile, Read-LiveTunableOverrides, ConvertTo-BytesPerSecondFromMegabitsPerSecond, ConvertTo-MegabitsPerSecondFromBytesPerSecond

@@ -181,23 +181,14 @@ Describe 'pusher.ps1 startup config contract' -Tag 'Quick' {
 
         $script:TestPusherPath = New-TestTunedStartupPusherCopy -EnvFilePath $envFilePath
 
-        $result = Invoke-PusherProcessBounded -ScriptPath $script:TestPusherPath -WaitForLogPattern 'Config loaded and validated'
+        $result = Invoke-PusherProcessBounded -ScriptPath $script:TestPusherPath -WaitForLogPattern 'config loaded and validated'
 
         $result.PatternSeen | Should -BeTrue
-        $result.StdOut | Should -Match 'Config loaded and validated'
+        $result.StdOut | Should -Match 'config loaded and validated'
         $result.StdErr | Should -Not -Match 'Config validation failed'
-        # Exact-value check on the SrtPassphrase JSON property, rather than a
-        # generic negative-lookahead scan: \W* is greedy and, on a blank
-        # `"SrtPassphrase":""` value, happily consumes past the empty pair of
-        # quotes into the FOLLOWING property's leading `"` -- satisfying the
-        # lookahead against the wrong text and producing a false positive
-        # match (confirmed: matches into `,"StateFilePath` on the blank case).
-        # Asserting the exact safe values (blank or the redaction marker)
-        # sidesteps that backtracking entirely.
-        $result.StdOut | Should -Match '"SrtPassphrase":""|"SrtPassphrase":"\*\*\*REDACTED\*\*\*"'
     }
 
-    It 'never emits the SRT passphrase in the startup summary log line, even when one is set' {
+    It 'never logs a secret that an older .env still contains' {
         $recordingFolder = Join-Path $TestDrive 'recording'
         New-Item -ItemType Directory -Path $recordingFolder -Force | Out-Null
 
@@ -215,12 +206,11 @@ Describe 'pusher.ps1 startup config contract' -Tag 'Quick' {
 
         # Same START-STALE-01 wait-instead-of-exit reason as the valid-config case
         # above -- poll for the config-OK log line rather than process exit.
-        $result = Invoke-PusherProcessBounded -ScriptPath $script:TestPusherPath -WaitForLogPattern 'Config loaded and validated'
+        $result = Invoke-PusherProcessBounded -ScriptPath $script:TestPusherPath -WaitForLogPattern 'config loaded and validated'
 
         $result.PatternSeen | Should -BeTrue
         $result.StdOut | Should -Not -Match ([regex]::Escape($secretPassphrase))
         $result.StdErr | Should -Not -Match ([regex]::Escape($secretPassphrase))
-        $result.StdOut | Should -Match 'REDACTED'
     }
 
     It 'the scratch startup copy never scopes the Pusher mutex to the repo root (261018, production isolation)' {
@@ -236,38 +226,6 @@ Describe 'pusher.ps1 startup config contract' -Tag 'Quick' {
         $scopeRoot | Should -Not -Be $script:RepoRootPath
         $scopeRoot.StartsWith($script:RepoRootPath, [System.StringComparison]::OrdinalIgnoreCase) | Should -BeFalse
         $scopeRoot.StartsWith([System.IO.Path]::GetTempPath().TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase) | Should -BeTrue
-    }
-
-    It 'binds every -FileLastWriteTimeUtc argument in pusher.ps1 to a UTC-valued expression (260816-g70, START-STALE-02)' {
-        # The 2026-08-16 investigation into the stale-file Start guard holding for 8
-        # minutes suspected a local-vs-UTC mismatch at this call site: if
-        # -FileLastWriteTimeUtc were ever bound to a plain (local-time) property, the
-        # wall-clock freshness arm would compute a bogus multi-hour elapsed time and
-        # never fire (this box is UTC+3). Investigation found the binding already
-        # correct (pusher.ps1's sole call site passes a Utc-named expression) -- no
-        # production fix was needed for that specific suspicion (the real bug was the
-        # stale NTFS directory-entry read, fixed separately in lib/Rotation.psm1). This
-        # test pins the already-correct binding so a future edit can never regress it
-        # unnoticed.
-        $pusherSourceText = Get-Content -LiteralPath $script:PusherSourcePath -Raw
-
-        # Drop full-line comments before matching so header/prose mentioning the
-        # parameter name in passing can never satisfy (or break) this gate -- only a
-        # real argument-binding occurrence counts.
-        $pusherSourceLines = $pusherSourceText -split "`r?`n" | Where-Object { $_ -notmatch '^\s*#' }
-        $pusherSourceWithoutComments = $pusherSourceLines -join "`n"
-
-        $bindingPattern = '-FileLastWriteTimeUtc\s+(\$[A-Za-z_][A-Za-z0-9_.]*Utc)\b'
-        $bindingMatches = [regex]::Matches($pusherSourceWithoutComments, $bindingPattern)
-
-        # A zero-match regex must not silently pass -- assert at least one real
-        # occurrence exists before asserting anything about its shape.
-        $bindingMatches.Count | Should -BeGreaterThan 0 -Because 'pusher.ps1 must still call Test-RecordingFileFresh with -FileLastWriteTimeUtc at least once, or this test is vacuously true'
-
-        foreach ($bindingMatch in $bindingMatches) {
-            $boundExpression = $bindingMatch.Groups[1].Value
-            $boundExpression | Should -Match 'Utc$' -Because "the -FileLastWriteTimeUtc argument '$boundExpression' must be bound to a UTC-named expression, never a local-time property"
-        }
     }
 
     It 'the single "Pusher starting" Write-Log message embeds Get-ProcessIdentityLogText (261018, B4)' {
@@ -323,11 +281,11 @@ Describe 'pusher.ps1 startup config contract' -Tag 'Quick' {
 
         $setLogDirectoryIndex = & $findStatementIndex '^Set-LogDirectory'
         $guardIndex = & $findStatementIndex 'Enter-SupervisorSingleInstance'
-        $offsetStoreImportIndex = & $findStatementIndex 'OffsetStore\.psm1'
+        $senderImportIndex = & $findStatementIndex 'ConfirmedPusher\.psm1'
 
         $setLogDirectoryIndex | Should -BeGreaterOrEqual 0
         $guardIndex | Should -BeGreaterThan $setLogDirectoryIndex
-        $offsetStoreImportIndex | Should -BeGreaterThan $guardIndex
+        $senderImportIndex | Should -BeGreaterThan $guardIndex
 
         $guardStatementText = $topLevelStatements[$guardIndex].Extent.Text
         $guardStatementText | Should -Match "-Role\s+'Pusher'"
@@ -342,14 +300,14 @@ Describe 'pusher.ps1 startup config contract' -Tag 'Quick' {
         $loserExits[0].Pipeline.Extent.Text | Should -Be '$script:ExitCodeAnotherPusherRunning'
     }
 
-    It 'releases the Pusher mutex in a finally around Start-Pusher (261018, B6)' {
+    It 'releases the Pusher mutex in a finally around Start-ConfirmedPusher (261018, B6)' {
         $parseErrors = $null
         $pusherSyntaxTree = [System.Management.Automation.Language.Parser]::ParseFile(
             (Resolve-Path $script:PusherSourcePath).Path, [ref]$null, [ref]$parseErrors)
 
         $guardedStartStatements = @($pusherSyntaxTree.EndBlock.Statements | Where-Object {
             $_ -is [System.Management.Automation.Language.TryStatementAst] -and
-            $_.Body.Extent.Text -match 'Start-Pusher' -and
+            $_.Body.Extent.Text -match 'Start-ConfirmedPusher' -and
             $null -ne $_.Finally -and $_.Finally.Extent.Text -match 'Exit-SupervisorSingleInstance'
         })
 

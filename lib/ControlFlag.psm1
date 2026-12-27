@@ -42,8 +42,7 @@
 # valid file over it atomically.
 #
 # 'stopped' is Finish: send everything, then exit. 'stopped-now' is Stop now: YouTube must
-# not play the rest. Only RELAY_PROTOCOL=confirmed can carry out Stop now; for the older
-# transports it is an ordinary stop.
+# not play the rest.
 #
 # Exports: Get-PusherDesiredState, Test-PusherExplicitStopRequested,
 #          Get-PusherOperatorRequest, Read-PusherControlSnapshot,
@@ -211,18 +210,15 @@ function Test-PusherLaunchWanted {
     .SYNOPSIS
     $true when a pusher is needed: to stream, to deliver a Stop now, or to go on with a
     Finish whose pusher died. Stop now matters after Finish: the pusher has exited while
-    YouTube still plays the buffer, so somebody must start one to tell the VPS. Only RELAY_PROTOCOL=confirmed can
-    do that; the older transports would send the backlog instead.
+    YouTube still plays the buffer, so somebody must start one to tell the VPS.
     #>
     [CmdletBinding()]
     [OutputType([bool])]
     param(
-        [Parameter(Mandatory)] [string] $ControlFilePath,
-        [AllowEmptyString()] [string] $RelayProtocol = ''
+        [Parameter(Mandatory)] [string] $ControlFilePath
     )
 
     if ((Get-PusherDesiredState -ControlFilePath $ControlFilePath) -eq 'streaming') { return $true }
-    if ($RelayProtocol -ne 'confirmed') { return $false }
 
     $operatorRequest = Get-PusherOperatorRequest -ControlFilePath $ControlFilePath
     if ($operatorRequest -eq 'stopped-now') { return $true }

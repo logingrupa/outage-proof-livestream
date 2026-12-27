@@ -1,6 +1,6 @@
 # DeliveryStore.psm1
 # Owner of the durable "what has the VPS not confirmed yet" state for
-# RELAY_PROTOCOL=confirmed (docs/confirmed-delivery-plan.md): segment ids, the ordered list
+# confirmed delivery (docs/confirmed-delivery-plan.md): segment ids, the ordered list
 # of unfinished segments, those set aside, and a short history of ended ones.
 #
 # The VPS's OFFSET answer decides where sending resumes, so confirmedBytes is only the last

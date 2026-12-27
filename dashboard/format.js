@@ -20,7 +20,6 @@
   const CHANNEL_NAME_PATTERN = /^[a-z0-9]{1,12}$/;
   const MAXIMUM_CHANNELS = 4;
   const CHANNEL_STATES = ["sending", "waiting", "down"];
-  const OLDER_TRANSPORTS = ["tcp", "srt"];
   const PHASES = ["waiting", "streaming", "finishing", "finished", "stopped"];
 
   // ---------- Values ----------
@@ -144,7 +143,6 @@
       pusherRunning,
       hasLiveStats,
       hasDelivery: phase !== null,
-      transport: isNonEmptyString(viewModel.RelayProtocol) ? viewModel.RelayProtocol : null,
       phase,
       isOver,
       networkUp,
@@ -377,10 +375,7 @@
       return { ...headline, detail: ["The pusher last reported ", strong(formatAge(snapshot.secondsSinceUpdate)), " ago. Open YouTube to check."] };
     }
     if (!snapshot.hasDelivery) {
-      const reason = OLDER_TRANSPORTS.includes(snapshot.transport)
-        ? `The pusher uses the older "${snapshot.transport}" connection, which can't confirm what reached the VPS.`
-        : "The pusher does not report what reached the VPS.";
-      return { ...headline, title: "Delivery is not confirmed", detail: [`${reason} Open YouTube to check.`] };
+      return { ...headline, title: "Delivery is not confirmed", detail: ["The pusher does not report what reached the VPS. Open YouTube to check."] };
     }
     if (snapshot.ackAgeSeconds === null) {
       return { ...headline, detail: ["The VPS has not confirmed anything yet. Open YouTube to check."] };

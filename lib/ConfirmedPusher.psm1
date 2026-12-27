@@ -1,12 +1,6 @@
 # ConfirmedPusher.psm1
-# The pusher loop for RELAY_PROTOCOL=confirmed (docs/confirmed-delivery-plan.md).
-#
-# Why this is a second loop and not a branch inside Start-Pusher: the ffmpeg loop treats
-# "ffmpeg's stdin took it" as delivered. That one assumption drives its offset commits,
-# rotation, drain, resume margins and exit code. Here nothing counts until the VPS confirms
-# it. pusher.ps1 therefore picks a loop in one place, and both loops share the same pacing,
-# backoff, rotation, stats and control-flag modules. Removing the ffmpeg push later removes
-# Start-Pusher and leaves this file as it is.
+# The pusher loop (docs/confirmed-delivery-plan.md). Nothing counts as sent until the VPS
+# confirms that it is stored.
 #
 # Position is never guessed: every connection starts with HELLO, and sending resumes at the
 # OFFSET the VPS answers. A pusher killed at any instant therefore neither skips nor repeats

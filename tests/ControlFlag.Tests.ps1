@@ -223,22 +223,21 @@ Describe 'ControlFlag' -Tag 'Quick' {
         It 'Request-PusherFinish: a Finish of a running service needs a pusher even if none is alive; stopping an idle one does not' {
             Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'
             Request-PusherFinish -ControlFilePath $script:ControlFilePath
-            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeFalse
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath | Should -BeFalse
 
             Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
             Request-PusherFinish -ControlFilePath $script:ControlFilePath
             Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'stopped'
-            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeTrue
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath | Should -BeTrue
         }
 
         It 'Test-PusherLaunchWanted: a stopped flag needs a pusher only while a confirmed Finish is unfinished' {
             Import-Module (Join-Path $PSScriptRoot '../lib/DeliveryMarkers.psm1')
             Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'stopped'
-            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeFalse
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath | Should -BeFalse
 
             Set-DeliveryMarker -StateDirectory $script:ControlTestRoot -Kind FinishPending
-            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'confirmed' | Should -BeTrue
-            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath -RelayProtocol 'tcp' | Should -BeFalse
+            Test-PusherLaunchWanted -ControlFilePath $script:ControlFilePath | Should -BeTrue
         }
 
         It 'overwrites a previous value rather than appending a second one' {

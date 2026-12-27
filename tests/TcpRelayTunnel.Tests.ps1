@@ -115,15 +115,13 @@ Describe 'tcp-relay-tunnel.ps1' -Tag 'Quick' {
             }
         }
 
-        It 'a task registered with host, user and key only: exits 1 and names exactly the missing port lines' {
-            Invoke-TunnelScript @('-VpsHost', '203.0.113.20', '-VpsUser', 'relay', '-IdentityFile', 'C:\keys\none') | Should -Be 1
+        It 'a task registered with host, user and key only connects, on the ports RELAY_PORT and PROBE_VPS_SSH_PORT give' {
+            [System.IO.File]::WriteAllText($script:EnvFilePath, "RELAY_PORT=9000`nPROBE_VPS_SSH_PORT=1`nRELAY_PROTOCOL=tcp`n")
+            Invoke-TunnelScript @('-VpsHost', '127.0.0.1', '-VpsUser', 'relay', '-IdentityFile', 'C:\keys\none') | Should -Be 255 -Because 'ssh itself ran and could not connect'
 
             $log = Get-Content -LiteralPath $script:TunnelLogPath -Raw
-            $log | Should -Match 'FATAL'
-            $log | Should -Match '(?m)^TUNNEL_VPS_PORT='
-            $log | Should -Match '(?m)^TUNNEL_LOCAL_PORT='
-            $log | Should -Match '(?m)^TUNNEL_REMOTE_PORT='
-            $log | Should -Not -Match '(?m)^TUNNEL_VPS_HOST='
+            $log | Should -Not -Match 'FATAL'
+            $log | Should -Match '127\.0\.0\.1:9000:127\.0\.0\.1:9000 via ssh -p 1 relay@127\.0\.0\.1'
         }
 
         It 'without a key and without a password program: exits 1 and names the key line' {

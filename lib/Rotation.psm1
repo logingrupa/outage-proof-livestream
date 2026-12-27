@@ -6,7 +6,7 @@
 # matching Pacer.psm1's pure-function convention so Rotation.Tests.ps1 needs no real
 # filesystem/process dependency.
 #
-# Exports: Get-NewestMatchingRecordingFile, Test-RotationDetected,
+# Exports: Get-NewestMatchingRecordingFile,
 #          Test-ObsProcessLiveness, Get-EndOfServiceDecision, Test-RecordingFileFresh,
 #          Get-RecordingFileLiveMetadata
 
@@ -21,8 +21,7 @@ function Get-NewestMatchingRecordingFile {
     <#
     .SYNOPSIS
     I/O wrapper: returns the newest-by-LastWriteTime file in RecordingFolderPath that
-    matches RecordingFilenameGlob, or $null if none match (caller guards this before
-    calling Test-RotationDetected). -LiteralPath on the folder + -Filter (which has no
+    matches RecordingFilenameGlob, or $null if none match. -LiteralPath on the folder + -Filter (which has no
     ".." traversal semantics) keeps enumeration inside the configured folder -- no
     filename is ever concatenated into a path by hand (T-03-01 mitigation).
     #>
@@ -38,23 +37,6 @@ function Get-NewestMatchingRecordingFile {
         Select-Object -First 1
 
     return $newest
-}
-
-function Test-RotationDetected {
-    <#
-    .SYNOPSIS
-    Pure decision: rotation is a positive signal only -- $true exactly when the newest
-    matching file's path differs from the currently-tailed path (D-02, never a timeout).
-    No filesystem access inside this function; NewestFile is supplied by the caller.
-    #>
-    [CmdletBinding()]
-    [OutputType([bool])]
-    param(
-        [Parameter(Mandatory)] $NewestFile,
-        [Parameter(Mandatory)] [string] $CurrentFilePath
-    )
-
-    return ($NewestFile.FullName -ne $CurrentFilePath)
 }
 
 function Test-ObsProcessLiveness {
@@ -267,4 +249,4 @@ function Get-RecordingFileLiveMetadata {
     }
 }
 
-Export-ModuleMember -Function Get-NewestMatchingRecordingFile, Test-RotationDetected, Test-ObsProcessLiveness, Get-EndOfServiceDecision, Test-RecordingFileFresh, Get-RecordingFileLiveMetadata
+Export-ModuleMember -Function Get-NewestMatchingRecordingFile, Test-ObsProcessLiveness, Get-EndOfServiceDecision, Test-RecordingFileFresh, Get-RecordingFileLiveMetadata

@@ -420,12 +420,12 @@ Describe 'Dashboard' -Tag 'Quick' {
             $result.PusherProcessAlive | Should -BeTrue
         }
 
-        It 'keeps Stop now available during a drain, and after the pusher exited only with confirmed delivery' {
+        It 'keeps Stop now available during a drain, and after the pusher exited only when something was delivered' {
             $draining = Get-DeliveryViewModel -Overrides @{ pusherState = 'Draining' }
             $draining.StopEnabled | Should -BeFalse
             $draining.StopNowEnabled | Should -BeTrue
-            (Get-DeliveryViewModel -Overrides @{ relayProtocol = 'tcp' } -PusherProcessAlive $false).StopNowEnabled | Should -BeFalse
-            (Get-DeliveryViewModel -Overrides @{ relayProtocol = 'confirmed' } -PusherProcessAlive $false).StopNowEnabled | Should -BeTrue
+            (Get-DeliveryViewModel -Overrides @{ delivery = [pscustomobject]@{ phase = 'finished' } } -PusherProcessAlive $false).StopNowEnabled | Should -BeTrue
+            (Get-DeliveryViewModel -Overrides @{ } -PusherProcessAlive $false).StopNowEnabled | Should -BeFalse
         }
     }
 
@@ -1580,17 +1580,6 @@ Describe 'Invoke-DashboardRequestHandler' -Tag 'Quick' {
             Should -Invoke Write-DotEnvFile -ModuleName Dashboard -Times 0
         }
 
-        It 'Test 10: GET /api/config returns the redacted config -- the raw SrtPassphrase canary never appears in the body' {
-            Mock Read-PusherConfig -ModuleName Dashboard { return [pscustomobject]@{ SrtPassphrase = 'CANARY-SECRET-VALUE'; RelayHost = '127.0.0.1' } }
-
-            $context = New-FakeDashboardContext -HttpMethod 'GET' -Path '/api/config'
-            Invoke-DashboardRequestHandler @script:HandlerParams -Context $context
-
-            $context.Response.StatusCode | Should -Be 200
-            $body = Get-FakeContextResponseBody -Context $context
-            $body | Should -Not -Match 'CANARY-SECRET-VALUE'
-            ($body | ConvertFrom-Json).SrtPassphrase | Should -Be '***REDACTED***'
-        }
     }
 
     Context 'StaticFile serving and traversal (T-05-02)' {

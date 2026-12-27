@@ -237,7 +237,7 @@ function Get-DashboardViewModel {
     CumulativeReconnectCount, OutageActive, LastClassificationCause,
     CatchUpCapUtilization, LastSuccessfulSendAgeSeconds, SessionFinished,
     LiveUptimeSeconds, SessionDurationSeconds, NewRecordingDetected,
-    NewRecordingFilePath, RelayProtocol, delivery, Reason.
+    NewRecordingFilePath, delivery, Reason.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -435,15 +435,10 @@ function Get-DashboardViewModel {
     $newRecordingDetected = -not [string]::IsNullOrEmpty($newRecordingDetectedFilePathRaw)
     $newRecordingFilePath = if ($newRecordingDetected) { $newRecordingDetectedFilePathRaw } else { $null }
 
-    # RelayProtocol (2026-07-26 tcp path): honest passthrough of which transport the RUNNING
-    # pusher session was started with; $null (never a fabricated 'srt') when the stats writer
-    # predates the field (D-13).
-    $relayProtocol = if (Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'relayProtocol') { $Stats.relayProtocol } else { $null }
-
     # Unlike Stop and Cut, "Stop now" stays available during a Finish, and also after the
-    # pusher has exited: YouTube still plays the buffer then, and with confirmed delivery the
+    # pusher has exited: YouTube still plays the buffer then, and the
     # supervisor starts a pusher just to stop it.
-    $stopNowEnabled = $PusherProcessAlive -or ($relayProtocol -eq 'confirmed')
+    $stopNowEnabled = $PusherProcessAlive -or (Test-DashboardStatsHasProperty -Stats $Stats -PropertyName 'delivery')
 
     return [pscustomobject]@{
         ConnectionState          = $connectionState
@@ -475,7 +470,6 @@ function Get-DashboardViewModel {
         SessionDurationSeconds   = $sessionDurationSeconds
         NewRecordingDetected     = $newRecordingDetected
         NewRecordingFilePath     = $newRecordingFilePath
-        RelayProtocol            = $relayProtocol
         delivery                 = $delivery
         Reason                   = $reason
     }
@@ -1114,7 +1108,7 @@ function Invoke-DashboardRequestHandler {
                     }
                     'cut' {
                         # D-08: the one existing seam, cut.ps1, which owns the order of flag and kill.
-                        Invoke-Cut -ControlFilePath $ControlFilePath -ScriptRoot $ScriptRoot | Out-Null
+                        Invoke-Cut -ControlFilePath $ControlFilePath -ScriptRoot $ScriptRoot
                         Write-Log -Level Warning -Message 'Dashboard control: Cut requested -- the un-sent backlog is abandoned'
                         Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
                             -Bytes (ConvertTo-DashboardJsonBytes -Json '{"success":true}')
@@ -1193,13 +1187,11 @@ function Invoke-DashboardRequestHandler {
             }
 
             'ApiConfigRead' {
-                # D-18: serve Get-RedactedConfig's output only, never the raw config --
-                # the repo is public/shareable, and this is the one HTTP surface that
-                # must never become the place a secret leaks (Test 10's canary).
+                # Read-PusherConfig returns only the settings in its own list, and none of them
+                # is a secret. A secret that somebody keeps in .env is not in that list.
                 $config = Read-PusherConfig -Path $EnvFilePath
-                $redactedConfig = Get-RedactedConfig -Config $config
-                $redactedConfig | Add-Member -NotePropertyName 'ReconnectChannels' -NotePropertyValue (Get-ReconnectableChannelIds -Config $config)
-                $json = $redactedConfig | ConvertTo-Json -Compress
+                $config | Add-Member -NotePropertyName 'ReconnectChannels' -NotePropertyValue (Get-ReconnectableChannelIds -Config $config)
+                $json = $config | ConvertTo-Json -Compress
                 Write-DashboardResponseBytes -Response $response -StatusCode 200 -ContentType 'application/json' `
                     -Bytes (ConvertTo-DashboardJsonBytes -Json $json)
             }

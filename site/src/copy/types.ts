@@ -64,19 +64,6 @@ export interface QuickstartCopy {
   groups: QuickstartGroup[]
 }
 
-export interface TransportRow {
-  transport: string
-  status: string
-  notes: string
-}
-
-export interface TransportCopy {
-  heading: string
-  lead: string
-  rows: TransportRow[]
-  defaultReason: string
-}
-
 export interface RequirementsGroup {
   title: string
   items: string[]
@@ -136,7 +123,6 @@ export interface SiteCopy {
   zeroCounters: ZeroCountersCopy
   dashboard: DashboardCopy
   quickstart: QuickstartCopy
-  transport: TransportCopy
   requirements: RequirementsCopy
   faq: FaqCopy
   mission: MissionCopy

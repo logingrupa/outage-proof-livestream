@@ -42,7 +42,7 @@ export const faq: FaqCopy = {
     {
       question: 'Is this a polished, supported product?',
       answer:
-        'No. It is church tooling from one deployment, not a polished product. The confirmed transport described here is new: it passed our tests, and it has not carried a real service yet. The older transport has carried our own services. The project assumes a specific workflow (OBS records to disk, a pusher tails that file, a VPS relay fans out to YouTube) and it has sharp edges. Read the code before you trust it with a service you cannot afford to lose.',
+        'No. It is church tooling from one deployment, not a polished product. This version is new: it passed our tests, and it has not carried a real service yet. Our own services have run on the version before it. The project assumes a specific workflow (OBS records to disk, a pusher tails that file, a VPS relay fans out to YouTube) and it has sharp edges. Read the code before you trust it with a service you cannot afford to lose.',
     },
   ],
 }

@@ -86,7 +86,7 @@ Describe 'StatsStore' -Tag 'Quick' {
         }
         $delivery = [ordered]@{ phase = 'streaming'; lastAckEpochSeconds = $null; channels = [ordered]@{ ru = [ordered]@{ bufferedBytes = [long] 6000000000; state = 'down' } } }
 
-        Save-PusherStats @parameters -RelayProtocol 'confirmed' -Delivery $delivery
+        Save-PusherStats @parameters -Delivery $delivery
         $restored = Read-PusherStats -StatsFilePath $script:StatsFilePath
         $restored.delivery.channels.ru.bufferedBytes | Should -Be 6000000000
         $restored.delivery.channels.ru.state | Should -Be 'down'

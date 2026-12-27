@@ -2,20 +2,9 @@
 # Unit tests for cut.ps1 (locked design extension, item 7) and for the supervisor
 # behaviour the cut button depends on to not undo itself.
 #
-# WHAT CUT IS. Stop = drain then stop: it sends the remaining backlog before exiting
-# (stop.ps1 + the explicit end-of-service signal, see ExplicitStop.Tests.ps1). Cut =
-# stop NOW, accepting the lost backlog -- the "this must not be going out" button for
-# wrong content live. The recording file on disk is never touched, so nothing is
-# destroyed and a later start.ps1 resumes from the persisted offset.
-#
-# WHY THE ORDER IS THE WHOLE DESIGN. Killing the pusher makes it exit non-zero, and
-# Get-SupervisorExitDecision classifies any non-zero-but-not-2 exit as a CRASH ->
-# Relaunch. If cut.ps1 killed first and set the flag second, the supervisor could
-# relaunch the very stream the operator just cut -- back on air, at the worst possible
-# moment. Setting desired=stopped FIRST means the crash path sleeps its backoff, loops,
-# re-reads the flag at the top of the tick, sees 'stopped', and idles: the relaunch is
-# decided but never happens. That re-read-at-top-of-tick ordering in Invoke-Supervisor
-# is load-bearing for the cut button, so it is pinned here rather than left implicit.
+# Cut is "Skip to live": the unsent part is dropped and the pusher starts again at the live
+# edge. The request must be on disk before the kill, and the control flag must never say
+# 'stopped', or a failure in between would end the stream.
 #
 # Both scripts are top-level (never modules), matching install.ps1/supervisor.ps1, so
 # they are dot-sourced here and never invoked -- the bottom
@@ -51,9 +40,6 @@ Describe 'cut.ps1' -Tag 'Quick' {
         $script:CutTestRoot = Join-Path $TestDrive ([Guid]::NewGuid())
         New-Item -ItemType Directory -Path $script:CutTestRoot -Force | Out-Null
         $script:ControlFilePath = Join-Path $script:CutTestRoot 'control.json'
-        # The flag-before-kill contract below is the older transports'; Skip to live has its
-        # own context.
-        [System.IO.File]::WriteAllText((Join-Path $script:CutTestRoot '.env'), "RELAY_PROTOCOL=tcp`n")
     }
 
     AfterEach {
@@ -63,76 +49,9 @@ Describe 'cut.ps1' -Tag 'Quick' {
         Pop-Location
     }
 
-    Context 'Invoke-Cut (flag BEFORE kill -- the correctness argument, not a style point)' {
-
-        It 'has already written desired=stopped at the instant it kills the pusher' {
-            # The assertion is an ORDER assertion, so it is taken from INSIDE the kill:
-            # the mock reads the real control file at the exact moment cut.ps1 asks for
-            # the kill. A flag-after-kill implementation reaches this line with the flag
-            # still 'streaming' and fails, which is the entire point -- a passing
-            # "Set-PusherDesiredState was called" check would say nothing about order.
-            $script:desiredStateAtKillTime = 'KILL-NEVER-HAPPENED'
-            Mock Stop-PusherProcesses {
-                $script:desiredStateAtKillTime = Get-PusherDesiredState -ControlFilePath $script:ControlFilePath
-                return 1
-            }
-            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
-
-            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Out-Null
-
-            # Guards the sentinel: without this, an implementation that never kills at
-            # all would leave the captured value untouched and could not be told apart
-            # from a correct one by the assertion below.
-            Should -Invoke Stop-PusherProcesses -Times 1 -Exactly
-            $script:desiredStateAtKillTime | Should -Be 'stopped' -Because 'a kill with the flag still streaming lets the supervisor classify the cut as a crash and relaunch the stream the operator just cut'
-        }
-
-        It 'leaves desired=stopped behind after the cut, so the supervisor stays down' {
-            Mock Stop-PusherProcesses { return 1 }
-            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
-
-            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Out-Null
-
-            Get-PusherDesiredState -ControlFilePath $script:ControlFilePath | Should -Be 'stopped'
-        }
-
-        It 'still writes the flag when there is no pusher running to kill (cut must be safe to press twice)' {
-            Mock Stop-PusherProcesses { return 0 }
-            Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
-
-            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Out-Null
-
-            Get-PusherDesiredState -ControlFilePath $script:ControlFilePath | Should -Be 'stopped'
-            Should -Invoke Stop-PusherProcesses -Times 1 -Exactly
-        }
-
-        It 'never touches the recording file or the persisted offset (cut abandons the backlog, it does not destroy it -- a later start.ps1 resumes from the offset)' {
-            Mock Stop-PusherProcesses { return 1 }
-            $recordingPath = Join-Path $script:CutTestRoot 'recording-001.ts'
-            $offsetPath = Join-Path $script:CutTestRoot 'offset.json'
-            [System.IO.File]::WriteAllBytes($recordingPath, (New-Object byte[] 3760))
-            [System.IO.File]::WriteAllText($offsetPath, '{"byteOffset":1880,"file":"recording-001.ts"}')
-            $recordingBytesBefore = [System.IO.File]::ReadAllBytes($recordingPath)
-            $offsetTextBefore = [System.IO.File]::ReadAllText($offsetPath)
-
-            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Out-Null
-
-            Test-Path -LiteralPath $recordingPath | Should -BeTrue
-            [System.IO.File]::ReadAllBytes($recordingPath).Length | Should -Be $recordingBytesBefore.Length
-            [System.IO.File]::ReadAllText($offsetPath) | Should -Be $offsetTextBefore
-        }
-
-        It 'returns 0 so the `exit (Invoke-Cut ...)` bottom guard reports a successful cut' {
-            Mock Stop-PusherProcesses { return 1 }
-
-            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Should -Be 0
-        }
-    }
-
-    Context 'Skip to live (RELAY_PROTOCOL=confirmed)' {
+    Context 'Invoke-Cut (Skip to live)' {
 
         BeforeEach {
-            [System.IO.File]::WriteAllText((Join-Path $script:CutTestRoot '.env'), "RELAY_PROTOCOL=confirmed`n")
             $script:StateDirectory = Join-Path $script:CutTestRoot 'state'
             $recordingPath = Join-Path $script:CutTestRoot 'recording-001.ts'
             [System.IO.File]::WriteAllBytes($recordingPath, [byte[]]::new(3760))
@@ -149,7 +68,7 @@ Describe 'cut.ps1' -Tag 'Quick' {
                 return 1
             }
 
-            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Should -Be 0
+            Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot
 
             $script:requestAtKillTime | Should -BeTrue
             $script:flagAtKillTime | Should -BeExactly 'streaming'
@@ -162,7 +81,7 @@ Describe 'cut.ps1' -Tag 'Quick' {
             $statePath = Join-Path $script:StateDirectory 'delivery.json'
             $lock = [System.IO.File]::Open($statePath, 'Open', 'Read', 'None')
             try {
-                Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot | Should -Be 0
+                Invoke-Cut -ControlFilePath $script:ControlFilePath -ScriptRoot $script:CutTestRoot
             } finally {
                 $lock.Dispose()
             }

@@ -150,7 +150,7 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
                 return New-FakePusherProcess -ExitCode 0
             }
 
-            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 5 -RelayProtocol 'confirmed'
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 5
 
             $script:LaunchCount | Should -Be 2
         }
@@ -161,7 +161,7 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
             Set-DeliveryMarker -StateDirectory (Split-Path -Parent $script:ControlFilePath) -Kind FinishPending
             Mock Start-PusherProcess { New-FakePusherProcess -ExitCode 2 }
 
-            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 4 -RelayProtocol 'confirmed'
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 4
 
             Should -Invoke Start-PusherProcess -Times 1 -Exactly
         }
@@ -175,7 +175,7 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
                 return New-FakePusherProcess -ExitCode 0
             }
 
-            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 5 -RelayProtocol 'confirmed'
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 5
 
             $script:LaunchCount | Should -Be 2
         }
@@ -190,17 +190,12 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
         }
 
         It 'starts one pusher to tell the VPS, then sets the flag to stopped' {
-            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 3 -RelayProtocol 'confirmed'
+            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 3
 
             Should -Invoke Start-PusherProcess -Times 1 -Exactly
             Get-PusherOperatorRequest -ControlFilePath $script:ControlFilePath | Should -BeExactly 'stopped'
         }
 
-        It 'starts nothing for RELAY_PROTOCOL=tcp, whose pusher would send the backlog' {
-            Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 3 -RelayProtocol 'tcp'
-
-            Should -Invoke Start-PusherProcess -Times 0 -Exactly
-        }
     }
 
     Context 'Invoke-Supervisor (boot = idle)' {
@@ -413,8 +408,8 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
             # overflow, which the supervisor then catches as a failed flag write.
             # Explicit parameters: $PSBoundParameters is EMPTY inside a Pester mock body, so
             # splatting it would call the real function without its mandatory parameters.
-            $script:RealSetPusherDesiredState = Get-Command -Name Set-PusherDesiredState -Module ControlFlag -CommandType Function
-            Mock Set-PusherDesiredState { & $script:RealSetPusherDesiredState -ControlFilePath $ControlFilePath -DesiredState $DesiredState }
+            $script:RealSetFlag = Get-Command -Name Set-PusherDesiredStateIfUnchanged -Module ControlFlag -CommandType Function
+            Mock Set-PusherDesiredStateIfUnchanged { & $script:RealSetFlag -ControlFilePath $ControlFilePath -ExpectedToken $ExpectedToken -DesiredState $DesiredState }
             Mock Start-ProbeHost { $null }
         }
 
@@ -430,7 +425,7 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
 
             Should -Invoke Start-PusherProcess -Times 1 -Exactly
             # The only flag write is the StayDown after that one launch.
-            Should -Invoke Set-PusherDesiredState -Times 1 -Exactly
+            Should -Invoke Set-PusherDesiredStateIfUnchanged -Times 1 -Exactly
             @($script:orphanGuardLogEntries | Where-Object { $_.Level -eq 'Warning' -and $_.Message -like '*Another pusher for this install is still running*' }).Count | Should -Be 1
             @($script:orphanGuardLogEntries | Where-Object { $_.Level -eq 'Info' -and $_.Message -like '*earlier pusher has exited*' }).Count | Should -Be 1
             @($script:orphanGuardLogEntries | Where-Object { $_.Message -like 'Relaunching the pusher in*' }).Count | Should -Be 0
@@ -502,10 +497,10 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
 
         It 'a failed stay-down flag write no longer ends the supervisor: it is retried every tick and no pusher is relaunched meanwhile' {
             $script:stayDownWriteCount = 0
-            Mock Set-PusherDesiredState {
+            Mock Set-PusherDesiredStateIfUnchanged {
                 $script:stayDownWriteCount++
                 if ($script:stayDownWriteCount -eq 1) { throw [System.IO.IOException]::new('locked') }
-                & $script:RealSetPusherDesiredState -ControlFilePath $ControlFilePath -DesiredState $DesiredState
+                & $script:RealSetFlag -ControlFilePath $ControlFilePath -ExpectedToken $ExpectedToken -DesiredState $DesiredState
             }
             Mock Start-PusherProcess { New-FakePusherProcess -ExitCode 0 }
             Mock Test-SingleInstanceMutexHeld { $false }
@@ -515,7 +510,7 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
 
             $script:exitCode | Should -Be 0
             Should -Invoke Start-PusherProcess -Times 1 -Exactly
-            Should -Invoke Set-PusherDesiredState -Times 2 -Exactly
+            Should -Invoke Set-PusherDesiredStateIfUnchanged -Times 2 -Exactly
             @($script:orphanGuardLogEntries | Where-Object { $_.Level -eq 'Error' }).Count | Should -Be 1
             Get-PusherDesiredState -ControlFilePath $script:ControlFilePath | Should -Be 'stopped'
         }
@@ -535,6 +530,8 @@ Describe 'supervisor.ps1' -Tag 'Quick' {
             Set-PusherDesiredState -ControlFilePath $script:ControlFilePath -DesiredState 'streaming'
             $recordingFilePath = Join-Path $script:AutoPickupRecordingFolderPath 'service.ts'
             Set-Content -LiteralPath $recordingFilePath -Value 'x' -Encoding utf8
+            New-Item -ItemType Directory -Path (Join-Path $script:SupervisorTestRoot 'state') -Force | Out-Null
+            @{ recordingFilePath = $recordingFilePath } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $script:SupervisorTestRoot 'state/stats.json')
 
             Invoke-Supervisor -ControlFilePath $script:ControlFilePath -ScriptRoot $script:SupervisorTestRoot -MaxTicks 1 `
                 -RecordingFolderPath $script:AutoPickupRecordingFolderPath -RecordingFilenameGlob '*.ts' `

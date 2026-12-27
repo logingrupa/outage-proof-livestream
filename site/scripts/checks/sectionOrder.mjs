@@ -1,7 +1,7 @@
 import { readDistHtml, pass, fail } from './_shared.mjs'
 
 export const name = 'sectionOrder'
-// Locked order (D-06), extended to eleven by D-24: `dashboard` inserted
+// Locked order (D-06), extended by D-24: `dashboard` inserted
 // between `zero-counters` and `quickstart` so the real evidence lands
 // immediately before the conversion moment.
 const ORDERED_IDS = [
@@ -11,7 +11,6 @@ const ORDERED_IDS = [
   'zero-counters',
   'dashboard',
   'quickstart',
-  'transport',
   'requirements',
   'faq',
   'mission',
@@ -35,5 +34,5 @@ export function run() {
     }
   }
 
-  return pass(`all eleven sections appear in the locked order: ${ORDERED_IDS.join(' -> ')}`)
+  return pass(`all ${ORDERED_IDS.length} sections appear in the locked order: ${ORDERED_IDS.join(' -> ')}`)
 }

@@ -90,13 +90,8 @@ test("a failed fetch says how old the picture is", () => {
   assert.match(detailText(headlineOf("normal", { input: { viewModel: null, secondsSinceFetch: null } })), /does not answer\. Open YouTube/);
 });
 
-test("the older transports say plainly that nothing is confirmed", () => {
-  for (const transport of ["tcp", "srt"]) {
-    const headline = headlineOf("normal", { view: { delivery: null, RelayProtocol: transport } });
-    assert.strictEqual(headline.title, "Delivery is not confirmed");
-    assert.match(detailText(headline), new RegExp(`older "${transport}" connection`));
-  }
-  assert.doesNotMatch(detailText(headlineOf("normal", { view: { delivery: null } })), /older/);
+test("a pusher that reports no delivery is never shown as confirmed", () => {
+  assert.strictEqual(headlineOf("normal", { view: { delivery: null } }).title, "Delivery is not confirmed");
 });
 
 test("a missing field is never read as healthy", () => {
@@ -396,7 +391,7 @@ test("Stop now stays available until YouTube has played everything", () => {
 });
 
 test("without confirmed delivery Skip and Stop now explain why they are off", () => {
-  const actions = actionsOf("normal", { view: { delivery: null, RelayProtocol: "tcp" } });
+  const actions = actionsOf("normal", { view: { delivery: null } });
   for (const id of ["skip", "stop-now"]) {
     assert.strictEqual(actions[id].enabled, false);
     assert.match(actions[id].result, /confirms delivery/);

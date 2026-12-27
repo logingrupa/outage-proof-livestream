@@ -1,5 +1,5 @@
 # ConfirmedDelivery.psm1
-# Sole owner of the TCP socket for RELAY_PROTOCOL=confirmed. Speaks the line protocol of
+# Sole owner of the TCP socket for confirmed delivery. Speaks the line protocol of
 # docs/confirmed-delivery-plan.md: HELLO/OFFSET/ACK for the upload, FINISH and STOP as short
 # connections of their own. It knows nothing about files, pacing or retries.
 #

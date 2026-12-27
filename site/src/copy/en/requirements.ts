@@ -5,7 +5,7 @@ export const requirements: RequirementsCopy = {
   groups: [
     {
       title: 'Church PC',
-      items: ['Windows 10 or newer', 'PowerShell 7.4+', 'ffmpeg 7.1.x on PATH'],
+      items: ['Windows 10 or newer', 'PowerShell 7.4+'],
     },
     {
       title: 'Relay',

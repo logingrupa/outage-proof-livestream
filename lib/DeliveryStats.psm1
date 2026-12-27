@@ -127,7 +127,7 @@ function Publish-DeliveryStats {
             -BackoffAttemptNumber $Context.ReconnectAttempt -CumulativeReconnectCount $Context.ReconnectCount -LastClassificationCause $Context.LastFailureCause `
             -CatchUpCapUtilization $Context.CapUtilization -OutageActive ($Context.ReconnectAttempt -gt 0) -StaleWithinSeconds $script:StatsStaleSeconds `
             -LastSuccessfulSendEpochSeconds $Context.LastAcknowledgementEpochSeconds -SessionStartEpochSeconds $Context.SessionStartEpochSeconds `
-            -RelayProtocol 'confirmed' -Delivery $delivery
+            -Delivery $delivery
     } catch {
         Write-RepeatedLog -Context $Context -Topic 'stats' -Message "Could not write the dashboard stats, the stream is unaffected: $($_.Exception.Message)"
     }

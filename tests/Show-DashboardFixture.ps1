@@ -37,7 +37,7 @@ function Get-FixtureAnswer {
 
     $json = switch ("$($Request.HttpMethod) $($Request.Url.AbsolutePath)") {
         'GET /api/stats' { Get-Content -LiteralPath (Join-Path $PSScriptRoot "fixtures/delivery/$Fixture.json") -Raw }
-        'GET /api/config' { '{"RelayProtocol":"confirmed","SendCeilingBytesPerSecond":5000000,"CatchUpMultiplier":1.5,"AutoPickupEnabled":false,"ReconnectChannels":["lv","ru"]}' }
+        'GET /api/config' { '{"SendCeilingBytesPerSecond":5000000,"CatchUpMultiplier":1.5,"AutoPickupEnabled":false,"ReconnectChannels":["lv","ru"]}' }
         'GET /api/recordings' { '[]' }
     }
     if ($json) {

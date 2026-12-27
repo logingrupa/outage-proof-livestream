@@ -1,4 +1,4 @@
-// Real telemetry from ONE service (2026-08-16, older tcp transport), read out of the pusher's own
+// Real telemetry from ONE service (2026-08-16, previous version), read out of the pusher's own
 // logs. Nothing here is modelled or retouched.
 //
 // Each row is [secondsFromStart, delaySecondsBehindLive, sendMegabitsPerSecond].
