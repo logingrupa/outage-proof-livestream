@@ -62,8 +62,8 @@ unacceptable.
 ### The ASCII banner in `index.html` is load-bearing
 
 The block-character banner at the top of `<body>` (the KING OF KINGS art,
-the Revelation 19:16 / Matthew 10:8 lines, the attributions) is reused
-verbatim from the sibling `pdfeditor.kingdom.lv/app/` project and is proven
+the Revelation 19:16 lines, the attributions) is adapted
+from the sibling `pdfeditor.kingdom.lv/app/` project and is proven
 to survive into `dist/index.html` by `asciiBannerSurvivesBuild`. **Do not
 introduce an HTML minifier or any build option that strips HTML comments**
 -- that check exists specifically to catch it if one ever does.
